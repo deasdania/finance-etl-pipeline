@@ -365,3 +365,63 @@ class Department(FinanceBase):
     __table_args__ = (
         UniqueConstraint("dept_name", name="uq_department_name"),
     )
+
+
+class OpeningBalance(FinanceBase):
+    """Opening balances — the journal gl does not have.
+
+    gl begins with the first Zahir callback (Nov-2025) and carries no
+    opening-balance journal, so the cash flow statement's opening cash would
+    otherwise be "movement since gl began". One row per balance sheet account,
+    as at the *end* of ``as_of``: gl movements dated on or before ``as_of`` are
+    taken to be inside the balance, movements after it are added to it.
+
+    Prefilled with zero rows for every balance sheet account in coa by
+    ``make cash-flow-inputs``; the amounts are entered by hand and the table is
+    the record. ``coa_code`` is the dashed coa key, as gl.coa_code.
+    """
+
+    __tablename__ = "opening_balance"
+
+    as_of = Column(Date, primary_key=True)
+    coa_code = Column(String(50), primary_key=True)
+    account_name = Column(String(200), nullable=True)
+    debit = Column(Numeric(18, 2), nullable=False, default=0, server_default="0")
+    credit = Column(Numeric(18, 2), nullable=False, default=0, server_default="0")
+    note = Column(Text, nullable=True)
+
+    # Same stamps as department: WIB, and updated_at moves only on a real change
+    # (trigger in migration a6d2c8f4e1b7).
+    created_at = Column(DateTime, nullable=False, default=now_jakarta,
+                        server_default=func.now())
+    updated_at = Column(DateTime, nullable=False, default=now_jakarta,
+                        server_default=func.now())
+
+
+class RevenueBackfill(FinanceBase):
+    """Revenue for months gl has none of, entered by hand.
+
+    Sales invoices reach gl from Zahir callbacks only from Sep-2026, and
+    sales_detail covers Jul–Aug; Jan–Jun 2026 has collections but no revenue.
+    The cash flow statement reads this table as a non-cash journal per row —
+    Dr A/R (amount + vat), Cr the revenue account (amount), Cr Sales VAT (vat) —
+    so net profit and the movement in receivables are complete. It is not posted
+    to gl, which stays what Zahir sent.
+
+    ``period`` is the month anchored at the 1st; ``amount`` excludes VAT and is
+    negative for returns.
+    """
+
+    __tablename__ = "revenue_backfill"
+
+    period = Column(Date, primary_key=True)
+    coa_code = Column(String(50), primary_key=True)
+    account_name = Column(String(200), nullable=True)
+    amount = Column(Numeric(18, 2), nullable=False, default=0, server_default="0")
+    vat = Column(Numeric(18, 2), nullable=False, default=0, server_default="0")
+    note = Column(Text, nullable=True)
+
+    created_at = Column(DateTime, nullable=False, default=now_jakarta,
+                        server_default=func.now())
+    updated_at = Column(DateTime, nullable=False, default=now_jakarta,
+                        server_default=func.now())

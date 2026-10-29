@@ -102,7 +102,7 @@ setelah `git pull`.
 ### 2.5 Verifikasi
 
 ```bash
-make test                                  # 184 test, tidak menyentuh database
+make test                                  # 244 test, tidak menyentuh database
 venv/bin/python etl_pipeline.py --last-days 1
 ```
 
@@ -313,6 +313,88 @@ make sales-import FILE=sales_detail.xlsx
 make sales-status                          # mana yang belum diposting
 ```
 
+### 5.4 Laporan arus kas (direct & indirect)
+
+Dibaca dari `accounting.gl` ditambah dua tabel input manual (lihat di bawah); tidak menulis ke `gl`.
+
+```bash
+make cash-flow P=SEP-2026                  # satu bulan
+make cash-flow P=OCT-2026 FROM=JAN-2026    # rentang, mis. year to date
+```
+
+Hasilnya tercetak di layar dan ditulis ke
+`cash_flow/output/cash_flow_<periode>.xlsx`: sheet `Direct`, `Indirect`,
+`Cash accounts` (saldo awal, mutasi, saldo akhir per akun kas), `Checks`, dan
+`Detail` (setiap baris GL di balik setiap angka laporan).
+
+**Kas** adalah akun yang di `coa` ber-`reporting_line` *Cash and cash
+equivalents* — petty cash 1111 dan bank 1112, termasuk 1112-42 Cash Transfer
+Inter A/C. Karena itu transfer antar-rekening saling hapus dan tidak muncul
+sebagai arus kas.
+
+Kedua metode dibangun dari identitas yang sama: setiap dokumen GL seimbang,
+jadi kas yang masuk/keluar sama dengan jumlah baris lawannya.
+
+- **Direct** — untuk setiap dokumen yang menyentuh kas, baris lawannya
+  dikelompokkan: A/R yang dilunasi = penerimaan dari pelanggan, beban yang
+  dibayar tunai = pembayaran ke pemasok, 1211 = pembelian aset tetap, dst.
+- **Indirect** — laba bersih + mutasi setiap akun neraca non-kas (penyesuaian
+  non-kas dan perubahan modal kerja). Bagian investasi, pendanaan, dan efek kurs
+  diambil persis dari dokumen kas yang sama dengan metode direct; hanya bagian
+  operasi yang disajikan berbeda.
+
+`Checks` memastikan, dalam sen integer tanpa toleransi, bahwa kedua metode sama
+dengan mutasi akun kas dan bahwa total operasinya sama. Jika ada cek yang
+gagal, perintahnya keluar dengan status gagal.
+
+Aturan klasifikasinya ada di `cash_flow/rules.py` (dicocokkan lewat prefix
+`coa_code` terpanjang). Yang perlu diketahui:
+
+| aturan | alasannya |
+|---|---|
+| Selisih kurs di `receivable_payment`/`payable_payment` ikut penerimaan pelanggan / pembayaran pemasok | itu bagian dari kas yang benar-benar diterima/dibayar; hanya revaluasi rekening bank yang menjadi *efek perubahan kurs* |
+| 1142-14 Work In Progress = aset tetap | isinya aset dalam penyelesaian (fit-out, renovasi lab) yang kemudian dikapitalisasi ke 1211 |
+| Pembayaran A/P untuk faktur aset tetap = investasi | porsi 1211/1142-14 dari A/P sebuah faktur dibawa ke pembayarannya lewat `payable_payment.purchase_id` |
+| 2311-12 TUV NORD AG = pendanaan | saldo jangka panjang ke induk yang direvaluasi bulanan, bukan utang dagang |
+| Bunga dibayar/diterima = operasi | pilihan yang diizinkan PSAK 2 / IAS 7 |
+
+#### Input manual: saldo awal dan pendapatan Jan–Jun 2026
+
+GL tidak punya dua hal yang dibutuhkan laporan ini, jadi keduanya diisi tangan
+di dua tabel `accounting` (database adalah acuannya, sama seperti tabel basis):
+
+```bash
+make cash-flow-inputs          # isi baris nol: AS_OF=2025-12-31, REV_FROM=JAN-2026, REV_TO=JUN-2026
+```
+
+Perintah ini hanya menambah baris yang belum ada, jadi angka yang sudah diisi
+tidak pernah ditimpa.
+
+| tabel | satu baris = | yang diisi |
+|---|---|---|
+| `opening_balance` | satu akun neraca pada akhir hari `as_of` | `debit` / `credit` (saldo normal aset di debit, kewajiban & ekuitas di kredit) |
+| `revenue_backfill` | satu akun 4xxx dalam satu bulan (`period` = tanggal 1) | `amount` (pendapatan **tanpa** PPN, negatif untuk retur) dan `vat` (PPN keluaran) |
+
+Cara laporan memakainya:
+
+- **Kas awal** = saldo akun kas di `as_of` terbaru *yang sudah diisi* sebelum
+  periode laporan, ditambah mutasi GL setelah tanggal itu. Mutasi GL pada atau
+  sebelum `as_of` dianggap sudah termasuk dalam saldo. Sheet `Cash accounts`
+  memperlihatkan kedua komponennya. Selama `opening_balance` belum diisi, kas
+  awal adalah akumulasi GL sejak Nov-2025. Begitu diisi, cek *opening balance
+  journal: debit = credit* ikut dijalankan.
+- **Pendapatan** dibaca sebagai jurnal non-kas akhir bulan: Dr 1121-11 A/R
+  (`amount + vat`), Cr akun pendapatan (`amount`), Cr 2124-11 Sales VAT (`vat`).
+  Jurnal ini mengubah laba bersih, A/R, dan utang PPN pada metode indirect;
+  metode direct dan saldo kas tidak berubah. Jurnalnya **tidak** diposting ke
+  `gl`, sehingga cost distribution dan sales distribution tidak terpengaruh.
+  Kalau GL ternyata sudah berisi pendapatan untuk bulan yang diisi, laporan
+  memberi peringatan karena pendapatannya akan terhitung dua kali.
+
+Satu batasan yang tetap ada: aset tetap yang di-*accrue* lewat 2121-12 Other
+Party Liability lalu dibayar lewat `cash_out` tidak bisa dilacak ke fakturnya,
+sehingga pembayarannya tetap masuk operasi.
+
 ---
 
 ## 6. Operasi harian
@@ -357,14 +439,18 @@ load/                    semua IO database
   gl_loader.py           tulis ke buku besar terpadu
   gl_reporting.py        perkaya gl dari coa
   sales_distribution.py  pipeline sales distribution
+  cash_flow.py           laporan arus kas: baca gl, tulis workbook
 models/                  definisi tabel SQLAlchemy
   finance.py             accounting
   cost_distribution.py   distribution
 cost_distribution/       engine cost distribution + METHODOLOGY.md
   sales_rules.py         aturan sales distribution (murni, tanpa database)
+cash_flow/               laporan arus kas
+  rules.py               klasifikasi akun -> baris laporan (murni)
+  statement.py           metode direct & indirect + cek rekonsiliasi (murni)
 alembic/finance/         migrasi accounting
 alembic/cost/            migrasi distribution
-tests/                   184 test, tidak menyentuh database
+tests/                   244 test, tidak menyentuh database
 ```
 
 ---

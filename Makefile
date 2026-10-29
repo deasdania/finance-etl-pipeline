@@ -1,4 +1,4 @@
-.PHONY: venv install run test clean migrate-source migrate-finance migrate rollback-source rollback-finance revision-source revision-finance cost-update cost-rev cost-check cost-seed cost-fixed cost-close cost-reopen migrate-cost sales-post sales-status sales-check sales-import sales-dist sales-dist-check sales-dist-seed
+.PHONY: venv install run test clean migrate-source migrate-finance migrate rollback-source rollback-finance revision-source revision-finance cost-update cost-rev cost-check cost-seed cost-fixed cost-close cost-reopen migrate-cost sales-post sales-status sales-check sales-import sales-dist sales-dist-check sales-dist-seed cash-flow cash-flow-inputs
 
 venv:
 	python3 -m venv venv
@@ -71,6 +71,24 @@ sales-dist-check:
 # Usage: make sales-dist-seed FILE=transforms/sales_invoice_distribution.xlsx
 sales-dist-seed:
 	venv/bin/python -m load.sales_distribution --seed-basis $(or $(FILE),transforms/sales_invoice_distribution.xlsx)
+
+# --- Cash flow statement ---
+
+# Direct and indirect statement from accounting.gl, with the checks that tie both
+# to the movement on the cash accounts. Prints the statements and writes a
+# workbook to cash_flow/output/; nothing is written to the database.
+# Usage: make cash-flow P=SEP-2026                 (one month)
+#        make cash-flow P=SEP-2026 FROM=JAN-2026   (a range, e.g. year to date)
+cash-flow:
+	@test -n "$(P)" || { echo "Usage: make cash-flow P=SEP-2026 [FROM=JAN-2026]"; exit 1; }
+	venv/bin/python -m load.cash_flow --period $(P) $(if $(FROM),--from $(FROM))
+
+# Prefill accounting.opening_balance (every balance sheet account, as at AS_OF)
+# and accounting.revenue_backfill (every 4xxx account, JAN..JUN-2026) with zero
+# rows to fill in by hand. Idempotent: an existing row is never touched.
+# Usage: make cash-flow-inputs [AS_OF=2025-12-31] [REV_FROM=JAN-2026] [REV_TO=JUN-2026]
+cash-flow-inputs:
+	venv/bin/python -m load.cash_flow --prepare-inputs $(if $(AS_OF),--as-of $(AS_OF)) $(if $(REV_FROM),--revenue-from $(REV_FROM)) $(if $(REV_TO),--revenue-to $(REV_TO))
 
 # --- Cost distribution ---
 
