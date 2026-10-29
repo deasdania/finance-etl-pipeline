@@ -6,19 +6,22 @@ from typing import Any, Dict, List, Optional
 
 from transforms.timeutil import to_wib
 
+from transforms.coa_master import resolve_account
 from transforms.forex import (
     BANK_CHARGE_CODE,
     BANK_CHARGE_NAME,
     forex_account,
     is_fx_settlement,
+    realized_difference,
+    ROUNDING_CODE,
+    ROUNDING_NAME,
 )
 from transforms.tax_master import resolve_discount_account
 
 
-# Withholding tax we deduct from the supplier and owe to the tax office (a
-# liability on the purchase side). coa 2124-23-000 -> normalized gl code 212423.
-WHT_ACCOUNT_CODE = "212423"
-WHT_ACCOUNT_NAME = "W/H TA 23 (Supplier/Vendor)"
+# Withholding tax we deduct from the supplier and owe to the tax office lives on
+# `discount.amount`, not on any field of its own — see the A/P settlement below.
+# `resolve_discount_account("purchase")` books it to 2124-23-000 (gl 212423).
 
 # Foreign-currency settlements leave an exchange difference posted as a realized
 # forex gain/loss (8104 / 9104, see transforms.forex). Capped so a large
@@ -213,8 +216,8 @@ def transform_payable_payment(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     1. Credit cash / bank from data.cash
     2. Debit other charge if data.others.amount is positive
     3. Credit other adjustment if data.others.amount is negative
-    4. Credit purchase discount from line_items[].discount.amount
-    5. Debit A/P from line_items[].payment.amount
+    4. Credit withholding tax (PPh 23) from line_items[].discount.amount
+    5. Debit A/P by net cash + that withholding
     """
     validate_payable_payment_payload(payload)
 
@@ -236,7 +239,9 @@ def transform_payable_payment(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     if cash_amount != 0:
         rows.append({
             **base,
-            "note": "Cash Payment",
+            # The cash side carries no note in the payload; `coa_name` already
+            # names the bank account, so nothing is invented here.
+            "note": None,
             "debit": Decimal("0"),
             "credit": cash_amount,
             "amount": compute_realization(cash_code, Decimal("0"), cash_amount),
@@ -252,30 +257,33 @@ def transform_payable_payment(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
         if other_amount == 0:
             continue
 
+        # Same as on the receivable side: the `others` line states its own
+        # account, resolved against the coa master so the code and name follow
+        # the chart of accounts structure.
         other_acc = other.get("account", {}) or {}
-        other_code = to_str(other_acc.get("code"))
-        other_name = other_acc.get("name")
+        other_code, other_name = resolve_account(
+            other_acc.get("code"),
+            other_acc.get("name"),
+            code_formatted=other_acc.get("code_formatted"),
+        )
         other_currency = get_nested(other, "currency", "code", default=base["currency"]) or base["currency"]
         other_exchange_rate = to_decimal(other.get("exchange_rate", base["exchange_rate"]))
 
         if other_amount < 0:
             debit = Decimal("0")
             credit = abs(other_amount)
-            note = "Other Adjustment"
         else:
             debit = other_amount
             credit = Decimal("0")
-            note = "Other Charge"
 
         # On an FX settlement, an exchange difference the source carries on the
         # Bank Administrative account is really a realized forex gain/loss.
         if fx and other_code == BANK_CHARGE_CODE:
             other_code, other_name = forex_account(is_debit=debit > 0)
-            note = other_name
 
         rows.append({
             **base,
-            "note": note,
+            "note": None,
             "debit": debit,
             "credit": credit,
             "amount": compute_realization(other_code, debit, credit),
@@ -322,7 +330,7 @@ def transform_payable_payment(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             disc_code, disc_coa_name = resolve_discount_account("purchase")
             rows.append({
                 **line_base,
-                "note": "Purchase Discount",
+                "note": line.get("note"),
                 "debit": Decimal("0"),
                 "credit": discount_amount,
                 "amount": compute_realization(disc_code, Decimal("0"), discount_amount),
@@ -333,29 +341,41 @@ def transform_payable_payment(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
         # Settle A/P by the amount ACTUALLY paid this time. Payments can be
         # partial — one bill may be paid over several installments — so we must
-        # NOT debit the full bill value (payable.amount, a reference only). Amount
-        # settled this payment = net cash for the line + discount taken + tax we
-        # withheld. That equals the sum of the credit lines, so the entry balances.
+        # NOT debit the full bill value (payable.amount, a reference only), and
+        # `payment.amount` is the balance still OUTSTANDING after this payment,
+        # not a component of it. Google Cloud invoice 5513860310 settles it:
+        # BMR.2026/04/032A pays 40,000,000 of 53,867,824 and reports
+        # payment.amount = 13,867,824; BMR.2026/05/047C-1 then pays that 13,867,824
+        # and reports payment.amount = 0. Adding it to the settlement therefore
+        # clears the whole bill on the first installment and debits A/P twice.
+        #
+        # Amount settled this payment = net cash for the line + tax withheld,
+        # which the source carries on `discount.amount` (2% PPh 23: bill
+        # 93,927,000 = cash 92,048,460 + discount 1,878,540). That equals the sum
+        # of the credit lines, so the entry balances.
         payable_amt = to_decimal(get_nested(line, "payable", "amount"))
         payment_amt = to_decimal(get_nested(line, "payment", "amount"))
         net_cash = to_decimal(line.get("amount"))
 
+        forex_diff = Decimal("0")
         if net_cash == 0:
             # No explicit per-line net cash -> full settlement of the line's gross.
             ap_settled = first_nonzero_amount(payable_amt, payment_amt)
-            wht_amount = Decimal("0")
         else:
-            # payment.amount is the withholding tax only when it is a distinct
-            # component (payment == payable just duplicates the gross -> no tax).
-            wht_amount = payment_amt if (payment_amt != 0 and payment_amt != payable_amt) else Decimal("0")
-            ap_settled = net_cash + discount_amount + wht_amount
+            # On a foreign settlement the liability comes off at the rate it was
+            # booked at, not the rate being paid today; the gap is realized forex.
+            # For an IDR document `relief` is simply `net_cash` and nothing else
+            # changes. See transforms.forex.realized_difference.
+            relief, forex_diff = (realized_difference(line, net_cash) if fx
+                                  else (net_cash, Decimal("0")))
+            ap_settled = relief + discount_amount
 
         ap_code = to_str(ap_acc.get("code"))
 
         if ap_settled != 0:
             rows.append({
                 **line_base,
-                "note": "Accounts Payable (Payment)",
+                "note": line.get("note"),
                 "debit": ap_settled,
                 "credit": Decimal("0"),
                 "amount": compute_realization(ap_code, ap_settled, Decimal("0")),
@@ -364,46 +384,49 @@ def transform_payable_payment(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
                 "source_line_id": to_str(line.get("id")),
             })
 
-        if wht_amount != 0:
+        # Paying more rupiah than the bill was booked at is a realized loss;
+        # paying less is a gain. Kept on its own row per line so the figure
+        # traces back to the invoice that produced it.
+        if forex_diff != 0:
+            fx_code, fx_name = forex_account(is_debit=forex_diff > 0)
+            fx_debit = forex_diff if forex_diff > 0 else Decimal("0")
+            fx_credit = -forex_diff if forex_diff < 0 else Decimal("0")
             rows.append({
                 **line_base,
-                "note": "Withholding Tax (PPh 23)",
-                "debit": Decimal("0"),
-                "credit": wht_amount,
-                "amount": compute_realization(WHT_ACCOUNT_CODE, Decimal("0"), wht_amount),
-                "account_code": WHT_ACCOUNT_CODE,
-                "coa_name": WHT_ACCOUNT_NAME,
-                "source_line_id": f"{to_str(line.get('id'))}_wht",
+                "note": None,
+                "debit": fx_debit,
+                "credit": fx_credit,
+                "amount": compute_realization(fx_code, fx_debit, fx_credit),
+                "account_code": fx_code,
+                "coa_name": fx_name,
+                "source_line_id": f"{to_str(line.get('id'))}_forex",
             })
 
     if not rows:
         raise ValueError(f"no rows generated for payable_payment source_id={data.get('id')}")
 
-    # Absorb the small balancing residual: on an FX settlement it is a realized
-    # forex gain/loss, otherwise a bank charge. Capped so a large gap still
-    # surfaces as an error for review.
+    # Absorb the small balancing residual on the rounding account, matching the
+    # ERP's "Auto Balance with Rounding Journal" control setting. The real
+    # exchange difference is already posted per line by realized_difference();
+    # what is left here is rounding, and mixing it into 8104/9104 was making
+    # those accounts disagree with Zahir by the width of the rounding. Capped so
+    # a large gap still surfaces as an error for review.
     total_debit = sum((to_decimal(r.get("debit")) for r in rows), Decimal("0"))
     total_credit = sum((to_decimal(r.get("credit")) for r in rows), Decimal("0"))
     residual = total_debit - total_credit
     if residual != 0 and abs(residual) <= FOREX_ROUNDING_MAX_ABS:
-        # residual > 0 -> add a credit (forex gain); < 0 -> add a debit (loss).
+        # residual > 0 -> add a credit; < 0 -> add a debit.
         debit = -residual if residual < 0 else Decimal("0")
         credit = residual if residual > 0 else Decimal("0")
-        if fx:
-            code, name = forex_account(is_debit=debit > 0)
-            source_line_id = "forex_diff"
-        else:
-            code, name = BANK_CHARGE_CODE, BANK_CHARGE_NAME
-            source_line_id = "bank_charge"
         rows.append({
             **base,
-            "note": name,
+            "note": None,
             "debit": debit,
             "credit": credit,
-            "amount": compute_realization(code, debit, credit),
-            "account_code": code,
-            "coa_name": name,
-            "source_line_id": source_line_id,
+            "amount": compute_realization(ROUNDING_CODE, debit, credit),
+            "account_code": ROUNDING_CODE,
+            "coa_name": ROUNDING_NAME,
+            "source_line_id": "rounding",
         })
 
     reconcile_rows(rows, source_id=str(data["id"]))

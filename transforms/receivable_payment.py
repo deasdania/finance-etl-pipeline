@@ -6,11 +6,15 @@ from typing import Any, Dict, List, Optional
 
 from transforms.timeutil import to_wib
 
+from transforms.coa_master import resolve_account
 from transforms.forex import (
     BANK_CHARGE_CODE,
     BANK_CHARGE_NAME,
     forex_account,
     is_fx_settlement,
+    realized_difference,
+    ROUNDING_CODE,
+    ROUNDING_NAME,
 )
 from transforms.tax_master import resolve_discount_account
 
@@ -19,10 +23,9 @@ from transforms.tax_master import resolve_discount_account
 # CONFIG
 # ============================================================
 
-# Withholding tax the customer deducts from our receivable (creditable prepaid
-# tax asset on the sales side). coa 1144-11-000 -> normalized gl code 114411.
-WHT_ACCOUNT_CODE = "114411"
-WHT_ACCOUNT_NAME = "Pre TA 23 (Cust./Client)"
+# Withholding tax the customer deducts from our receivable (a creditable prepaid
+# tax asset) rides on `discount.amount` — see the A/R settlement below.
+# `resolve_discount_account("sales")` books it to 1144-11-000 (gl 114411).
 
 DEFAULT_CASH_ACCOUNT = {
     "account_code": "111999",
@@ -35,6 +38,13 @@ DEFAULT_CASH_ACCOUNT = {
 BANK_CHARGE_ACCOUNT_CODE = BANK_CHARGE_CODE
 BANK_CHARGE_ACCOUNT_NAME = BANK_CHARGE_NAME
 BANK_CHARGE_MAX_ABS = Decimal("50000")
+
+# Counter-account when the balancing residual falls on the CREDIT side. Debits
+# already exceed credits there, so the gap is not a fee the bank deducted from
+# the receipt: the ERP states the charge explicitly in `others` and funds it out
+# of Various Expense. coa 9107-00-000 -> normalized gl code 9107.
+VARIOUS_EXPENSE_ACCOUNT_CODE = "9107"
+VARIOUS_EXPENSE_ACCOUNT_NAME = "Various Expense"
 
 
 # ============================================================
@@ -286,7 +296,9 @@ def transform_receivable_payment(payload: Dict[str, Any]) -> List[Dict[str, Any]
     if cash_amount != 0:
         rows.append({
             **base,
-            "note": "Cash Receipt",
+            # The cash side carries no note in the payload; `coa_name` already
+            # names the bank account, so nothing is invented here.
+            "note": None,
             "debit": cash_amount,
             "credit": Decimal("0"),
             "amount": compute_realization(cash_code, cash_amount, Decimal("0")),
@@ -307,30 +319,42 @@ def transform_receivable_payment(payload: Dict[str, Any]) -> List[Dict[str, Any]
         if other_amount == 0:
             continue
 
+        # The account is whatever the payload states — the `others` line lands on
+        # 6924, 9107, 8106, Sales VAT, Pre TA 23 and more — resolved against the
+        # coa master so the code and name follow the chart of accounts structure
+        # rather than the payload's spelling of them.
         other_acc = other.get("account", {}) or {}
-        other_code = to_str(other_acc.get("code"))
-        other_name = other_acc.get("name")
+        other_code, other_name = resolve_account(
+            other_acc.get("code"),
+            other_acc.get("name"),
+            code_formatted=other_acc.get("code_formatted"),
+        )
         other_currency = get_nested(other, "currency", "code", default=base["currency"]) or base["currency"]
         other_exchange_rate = to_decimal(other.get("exchange_rate", base["exchange_rate"]))
 
         if other_amount < 0:
             debit = abs(other_amount)
             credit = Decimal("0")
-            note = "Other Charge"
         else:
             debit = Decimal("0")
             credit = other_amount
-            note = "Other Adjustment"
 
-        # On an FX settlement, an exchange difference the source carries on the
-        # Bank Administrative account is really a realized forex gain/loss.
-        if fx and other_code == BANK_CHARGE_CODE:
+        # On an FX settlement the source sometimes parks an exchange difference
+        # on the Bank Administrative account; that is a realized forex
+        # gain/loss, not a fee. It is told apart by `amount_origin`: a genuine
+        # bank charge is levied in the foreign currency and carries one, while
+        # an exchange difference exists only in the booking currency.
+        #
+        # Without that test every foreign-currency bank fee was reclassified —
+        # e.g. HSBCD.2026/07/023, a USD 27.00 charge the ERP shows on 6924,
+        # was posted to realized forex loss instead.
+        other_origin = to_decimal(other.get("amount_origin"))
+        if fx and other_code == BANK_CHARGE_CODE and other_origin == 0:
             other_code, other_name = forex_account(is_debit=debit > 0)
-            note = other_name
 
         rows.append({
             **base,
-            "note": note,
+            "note": None,
             "debit": debit,
             "credit": credit,
             "amount": compute_realization(other_code, debit, credit),
@@ -379,7 +403,7 @@ def transform_receivable_payment(payload: Dict[str, Any]) -> List[Dict[str, Any]
             disc_code, disc_coa_name = resolve_discount_account("sales")
             rows.append({
                 **line_base,
-                "note": "Sales Discount",
+                "note": line.get("note"),
                 "debit": discount_amount,
                 "credit": Decimal("0"),
                 "amount": compute_realization(disc_code, discount_amount, Decimal("0")),
@@ -388,32 +412,41 @@ def transform_receivable_payment(payload: Dict[str, Any]) -> List[Dict[str, Any]
                 "source_line_id": f"{to_str(line.get('id'))}_discount",
             })
 
-        # 3b/3c) Settle A/R by the amount ACTUALLY paid this time. Payments can be
+        # 3b) Settle A/R by the amount ACTUALLY paid this time. Payments can be
         # partial — one invoice may be paid over several installments — so we must
-        # NOT credit the full invoice value (payable.amount, a reference only).
-        # Amount settled this payment = net cash for the line + discount taken +
-        # tax the customer withheld. That equals the sum of the debit lines, so
-        # the entry balances.
+        # NOT credit the full invoice value (payable.amount, a reference only), and
+        # `payment.amount` is the balance still OUTSTANDING after this payment, not
+        # a component of it. Invoice 25eda212 shows it: HSBCR.2026/01/0387 collects
+        # 19,950,000 of 19,980,000 and reports payment.amount = 30,000; the follow-up
+        # collects that 30,000 and reports 0. Reading it as withheld tax credited the
+        # whole invoice on the first installment and left a phantom Pre TA 23 —
+        # HSBCD.2026/07/023 posted A/R 7,387,290.87 where the ERP shows 6,928,704.36,
+        # the difference being exactly the 458,586.51 still outstanding.
+        #
+        # Tax the customer actually withheld arrives on `discount.amount`, booked to
+        # Pre TA 23 just above. Amount settled = net cash + that withholding, which
+        # equals the sum of the debit lines, so the entry balances.
         payable_amt = to_decimal(get_nested(line, "payable", "amount"))
         payment_amt = to_decimal(get_nested(line, "payment", "amount"))
         net_cash = to_decimal(line.get("amount"))
 
+        forex_diff = Decimal("0")
         if net_cash == 0:
             # No explicit per-line net cash -> full settlement of the line's gross.
             ar_settled = first_nonzero_amount(payable_amt, payment_amt)
-            wht_amount = Decimal("0")
         else:
-            # payment.amount is the withholding tax only when it is a distinct
-            # component (payment == payable just duplicates the gross -> no tax).
-            wht_amount = payment_amt if (payment_amt != 0 and payment_amt != payable_amt) else Decimal("0")
-            ar_settled = net_cash + discount_amount + wht_amount
+            # Mirror of the payable side: the receivable is cleared at the rate it
+            # was invoiced at, and the gap against today's cash is realized forex.
+            relief, forex_diff = (realized_difference(line, net_cash) if fx
+                                  else (net_cash, Decimal("0")))
+            ar_settled = relief + discount_amount
 
         ar_code = to_str(ar_acc.get("code"))
 
         if ar_settled != 0:
             rows.append({
                 **line_base,
-                "note": "Accounts Receivable (Payment)",
+                "note": line.get("note"),
                 "debit": Decimal("0"),
                 "credit": ar_settled,
                 "amount": compute_realization(ar_code, Decimal("0"), ar_settled),
@@ -422,39 +455,45 @@ def transform_receivable_payment(payload: Dict[str, Any]) -> List[Dict[str, Any]
                 "source_line_id": to_str(line.get("id")),
             })
 
-        if wht_amount != 0:
+        # Receiving more rupiah than the invoice was booked at is a realized
+        # gain; receiving less is a loss. One row per line, so the figure traces
+        # back to the invoice it came from.
+        if forex_diff != 0:
+            fx_code, fx_name = forex_account(is_debit=forex_diff < 0)
+            fx_debit = -forex_diff if forex_diff < 0 else Decimal("0")
+            fx_credit = forex_diff if forex_diff > 0 else Decimal("0")
             rows.append({
                 **line_base,
-                "note": "Withholding Tax (PPh 23)",
-                "debit": wht_amount,
-                "credit": Decimal("0"),
-                "amount": compute_realization(WHT_ACCOUNT_CODE, wht_amount, Decimal("0")),
-                "account_code": WHT_ACCOUNT_CODE,
-                "coa_name": WHT_ACCOUNT_NAME,
-                "source_line_id": f"{to_str(line.get('id'))}_wht",
+                "note": None,
+                "debit": fx_debit,
+                "credit": fx_credit,
+                "amount": compute_realization(fx_code, fx_debit, fx_credit),
+                "account_code": fx_code,
+                "coa_name": fx_name,
+                "source_line_id": f"{to_str(line.get('id'))}_forex",
             })
 
     if not rows:
         raise ValueError(f"no rows generated for receivable_payment source_id={data.get('id')}")
 
-    # Absorb the small balancing residual: on an FX settlement it is a realized
-    # forex gain/loss, otherwise an unrecorded bank admin fee (cash received <
-    # amount settled). Capped so a large discrepancy still surfaces as an error.
+    # Absorb the small balancing residual on the rounding account, matching the
+    # ERP's "Auto Balance with Rounding Journal" control setting. One account in
+    # either direction: the residual is rounding, not a fee and not an exchange
+    # difference, and sending it to 6924/8104/9104 by its sign made each of those
+    # disagree with Zahir. Capped so a large discrepancy still surfaces as an
+    # error rather than being masked.
     total_debit = sum((to_decimal(r.get("debit")) for r in rows), Decimal("0"))
     total_credit = sum((to_decimal(r.get("credit")) for r in rows), Decimal("0"))
     residual = total_credit - total_debit
+
     if residual != 0 and abs(residual) <= BANK_CHARGE_MAX_ABS:
         debit = residual if residual > 0 else Decimal("0")
         credit = -residual if residual < 0 else Decimal("0")
-        if fx:
-            code, name = forex_account(is_debit=debit > 0)
-            source_line_id = "forex_diff"
-        else:
-            code, name = BANK_CHARGE_ACCOUNT_CODE, BANK_CHARGE_ACCOUNT_NAME
-            source_line_id = "bank_charge"
+        code, name = ROUNDING_CODE, ROUNDING_NAME
+        source_line_id = "rounding"
         rows.append({
             **base,
-            "note": name,
+            "note": None,
             "debit": debit,
             "credit": credit,
             "amount": compute_realization(code, debit, credit),

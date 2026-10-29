@@ -181,7 +181,7 @@ def transform_purchase_return(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
         rows.append({
             **base,
-            "note": "Accounts Payable Reversal",
+            "note": None,
             "debit": payable_amount,
             "credit": Decimal("0"),
             "amount": compute_realization(account_code, payable_amount, Decimal("0")),
@@ -198,15 +198,21 @@ def transform_purchase_return(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
         curr = line.get("currency") or data.get("currency") or {}
         acc = line.get("account") or {}
 
+        line_xr = to_decimal(line.get("exchange_rate", base["exchange_rate"]))
         line_base = {
             **base,
             "dept_code": dept.get("code"),
             "department": dept.get("name"),
             "project": proj.get("name"),
             "currency": curr.get("code") or base["currency"],
-            "exchange_rate": to_decimal(line.get("exchange_rate", base["exchange_rate"])),
+            "exchange_rate": line_xr,
         }
 
+        # Line-item amounts are in the transaction (origin) currency, while the
+        # payment side uses the base-currency `amount`. Convert the credit side to
+        # base currency so the journal balances. For base-currency returns the
+        # exchange rate is 1, leaving the value unchanged.
+        #
         # The expense reversal is credited GROSS (pre-discount subtotal) and the
         # line discount is reversed with a DEBIT to W/H TA 23 — the mirror of the
         # purchase invoice, which credits it. Grossing up and debiting the same
@@ -217,14 +223,14 @@ def transform_purchase_return(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             if line.get("subtotal_after_discount") is not None
             else line.get("subtotal_before_discount")
         )
-        purchase_reversal = before_amount
-        discount_amount = before_amount - after_amount
+        purchase_reversal = before_amount * line_xr
+        discount_amount = (before_amount - after_amount) * line_xr
         account_code = to_str(acc.get("code"))
 
         if purchase_reversal != 0:
             rows.append({
                 **line_base,
-                "note": line.get("description") or "Purchase Return",
+                "note": line.get("note"),
                 "debit": Decimal("0"),
                 "credit": purchase_reversal,
                 "amount": compute_realization(account_code, Decimal("0"), purchase_reversal),
@@ -237,7 +243,7 @@ def transform_purchase_return(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             disc_code, disc_coa_name = resolve_discount_account("purchase")
             rows.append({
                 **line_base,
-                "note": "Discount",
+                "note": line.get("note"),
                 "debit": discount_amount,
                 "credit": Decimal("0"),
                 "amount": compute_realization(disc_code, discount_amount, Decimal("0")),
@@ -247,7 +253,7 @@ def transform_purchase_return(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             })
 
         for tax in line.get("taxes", []) or []:
-            tax_amount = to_decimal(tax.get("amount"))
+            tax_amount = to_decimal(tax.get("amount")) * line_xr
             if tax_amount == 0:
                 continue
 
@@ -255,7 +261,7 @@ def transform_purchase_return(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
             rows.append({
                 **line_base,
-                "note": tax.get("name") or tax.get("code") or "Input Tax Reversal",
+                "note": line.get("note"),
                 "debit": Decimal("0"),
                 "credit": tax_amount,
                 "amount": compute_realization(tax_code, Decimal("0"), tax_amount),

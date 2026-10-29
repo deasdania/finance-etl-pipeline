@@ -15,6 +15,7 @@ import pytest
 from cost_distribution import pipeline as P
 from dataclasses import replace
 
+from cost_distribution.basis import coa_reporting_conflicts
 from cost_distribution.config import Config, OUTPUT_COLUMNS, load_config
 from cost_distribution.periods import month_name_id, previous_period
 
@@ -94,6 +95,36 @@ def test_reporting_columns_come_from_coa(cfg, sheets):
     assert set(resolved["Reporting Account Name"]) == {"Wages and salaries"}
 
 
+# --- Distribution And Allocation --------------------------------------------
+def test_daa_is_the_allocation_method_and_nothing_else(cfg, sheets):
+    """The column mirrors basis_allocation.distribution, verbatim.
+
+    It used to append " / <receiving dept>", which restated a column already on
+    the row and made the value impossible to join back to the basis table.
+    """
+    sheets["LOGIC"] = pd.DataFrame([{
+        "Account Code": "6101-00-000", "Account Name": "Salary Expense",
+        "PC": _ADMIN, "Distribution": "FTE - All", "Code": None,
+    }])
+    _, _, base, _ = _base(cfg, sheets)
+
+    dist = base[base[P._METHOD].notna()]
+    assert len(dist), "expected the LOGIC rule to distribute the admin line"
+    assert set(dist["Distribution And Allocation"]) == {"FTE - All"}
+    # Joinable straight back to the basis it came from.
+    assert set(dist["Distribution And Allocation"]) <= set(sheets["ALLOCATION"]["Distribution"])
+    # More than one receiving dept, all carrying the same unqualified label.
+    assert dist["New Dept"].nunique() > 1
+
+
+def test_daa_is_blank_for_a_direct_charge(cfg, sheets):
+    """No rule, no method, nothing to name."""
+    _, _, base, _ = _base(cfg, sheets)
+    direct = base[base[P._METHOD].isna()]
+    assert len(direct)
+    assert direct["Distribution And Allocation"].isna().all()
+
+
 def test_reporting_columns_fall_back_when_coa_lacks_them(cfg, sheets):
     """A V.04-shaped COA (no Reporting Code/Account) must still resolve."""
     sheets["COA"] = sheets["COA"].drop(columns=["Reporting Code", "Reporting Account"])
@@ -101,6 +132,69 @@ def test_reporting_columns_fall_back_when_coa_lacks_them(cfg, sheets):
     assert resolved["Reporting Code"].isna().all()
     # Label degrades to the reporting line alone rather than blowing up.
     assert set(resolved["Reporting Account"]) == {"Wages and salaries"}
+
+
+
+# --- COA vs the reporting-line master --------------------------------------
+def _coa_rl():
+    """One account on a real reporting line, plus the RL master behind it."""
+    coa = pd.DataFrame([{
+        "Code": "5100-00-000", "Account Name": "Internal services charges",
+        "Reporting Code": "110",
+        "Reporting Line": "Internal services charges (productive hours)",
+        "Reporting Account": "110 Internal services charges (productive hours)",
+    }])
+    rl = pd.DataFrame([
+        {"Reporting Line": "002", "reporting_line_name": "Sales revenues third parties outside Germany"},
+        {"Reporting Line": "110", "reporting_line_name": "Internal services charges (productive hours)"},
+    ])
+    return coa, rl
+
+
+def test_coa_consistent_with_the_reporting_line_master():
+    coa, rl = _coa_rl()
+    assert coa_reporting_conflicts(coa, rl).empty
+
+
+def test_coa_renumbered_to_a_new_line_but_left_on_the_old_code():
+    """5100 moved from revenue to cost of sales carrying the revenue line's code.
+
+    The name was updated and the code and label were not — the exact half-made
+    change this check exists to catch, and the label is what the output reports
+    the account under.
+    """
+    coa, rl = _coa_rl()
+    coa.loc[0, "Reporting Code"] = "002"
+    coa.loc[0, "Reporting Account"] = "002 Sales revenues third parties outside Germany"
+
+    conflicts = coa_reporting_conflicts(coa, rl)
+    assert set(conflicts["conflict"]) == {"label", "name"}
+    assert set(conflicts["Code"]) == {"5100-00-000"}
+    expected_name = conflicts.loc[conflicts["conflict"] == "name", "expected"].iloc[0]
+    assert expected_name == "Sales revenues third parties outside Germany"
+
+
+def test_coa_reporting_code_absent_from_the_master_is_flagged():
+    coa, rl = _coa_rl()
+    coa.loc[0, "Reporting Code"] = "999"
+    coa.loc[0, "Reporting Account"] = "999 Internal services charges (productive hours)"
+    assert list(coa_reporting_conflicts(coa, rl)["conflict"]) == ["unknown_code"]
+
+
+def test_coa_line_name_differing_only_in_case_is_not_a_conflict():
+    """COA and RL are hand-maintained and disagree on capitalisation."""
+    coa, rl = _coa_rl()
+    coa.loc[0, "Reporting Line"] = "Internal Services Charges (Productive Hours)"
+    coa.loc[0, "Reporting Account"] = "110 Internal Services Charges (Productive Hours)"
+    assert coa_reporting_conflicts(coa, rl).empty
+
+
+def test_coa_without_the_rl_master_still_checks_its_own_label():
+    """RL is reference-only; its absence must not silence the label check."""
+    coa, _ = _coa_rl()
+    coa.loc[0, "Reporting Account"] = "002 Sales revenues third parties outside Germany"
+    empty_rl = pd.DataFrame(columns=["Reporting Line", "reporting_line_name"])
+    assert list(coa_reporting_conflicts(coa, empty_rl)["conflict"]) == ["label"]
 
 
 # --- overhead weights ------------------------------------------------------
@@ -160,11 +254,34 @@ def test_sweep_metadata_matches_the_workbook_convention(cfg, sheets):
     assert row["Account"] == "7501-00-000 Allocation Overhead"
     assert row["Reporting Code"] == "360"                # from COA, not the legacy 660
     assert row["Description"] == "Allocation Overhead 0726"
-    assert row["Distribution And Allocation"] == "FTE : PC Juni"   # prior month, Indonesian
     assert str(row["Date"]) == "2026-07-01"              # anchored at the 1st
     assert pd.isna(row[P._GL_ID])                        # derived, not a GL line
     # Receiving depts get their Div/PC from the master, like any other row.
     assert set(oh["PC"]) == {_ADMIN, _REV}
+
+
+def test_sweep_label_names_the_split_it_actually_uses(cfg, sheets):
+    """The sweep is labelled for the receiving profit centres, not for the
+    ALLOCATION method it starts from.
+
+    Its weights are `overhead_basis_method`'s roster with every swept PC removed
+    and the rest renormalised — a different split from the one that method
+    stores, so naming it after that method would describe a split the block does
+    not use. Not the month either: `period` and `Date` already carry that.
+    """
+    lk, _, base, _ = _base(cfg, sheets)
+    oh = P.sweep_overhead(cfg, base, lk)
+    assert set(oh["Distribution And Allocation"]) == {cfg.overhead_label}
+    assert cfg.overhead_label != cfg.overhead_basis_method
+
+
+def test_the_sweep_never_charges_back_to_a_swept_department(cfg, sheets):
+    """What makes the label true: no `overhead_sweep_pc` department receives."""
+    lk, _, base, _ = _base(cfg, sheets)
+    oh = P.sweep_overhead(cfg, base, lk)
+    receiving = oh[oh["Percentage"] != 1]
+    assert len(receiving)
+    assert cfg.overhead_sweep_pc not in set(receiving["PC"])
 
 
 def test_sweep_disabled_returns_nothing(cfg, sheets):
@@ -197,6 +314,62 @@ def test_validate_rejects_a_sweep_that_moves_the_total(cfg, sheets):
     oh.loc[oh.index[0], "Allocation"] += 1.0          # break the zero-sum property
     with pytest.raises(ValueError, match="not zero-sum"):
         P.validate(cfg, resolved, base, rejects, lk, oh)
+
+
+# --- a swept department that nets negative ---------------------------------
+def _with_credited_admin_dept(sheets):
+    """Admin Two carries only an internal service charge credited to it.
+
+    5100 is cost of sales, so the credit is a cost *reduction*: Amount -40. That
+    takes the department's whole balance negative, which is what the sweep has to
+    cope with — its reversal row comes out positive.
+    """
+    sheets["COA"] = pd.concat([sheets["COA"], pd.DataFrame([
+        {"Code": "5100-00-000", "Account Name": "Internal services charges",
+         "Reporting Code": "110",
+         "Reporting Line": "Internal services charges (productive hours)",
+         "Reporting Account": "110 Internal services charges (productive hours)"},
+    ])], ignore_index=True)
+    sheets["GL"] = pd.concat([sheets["GL"], pd.DataFrame([
+        {"Date": "2026-07-07", "Type": "GJ", "Ref No.": "R-3", "Contact": "x",
+         "Description": "d", "Note": None, "Dept": "Admin Two", "Project": "N/A",
+         "Curr": "IDR", "Debit": 0.0, "Credit": 40.0, "Balance": -40.0,
+         "Account Code": "5100-00-000", "Account Name": "Internal services charges"},
+    ])], ignore_index=True)
+    return sheets
+
+
+def test_credit_to_a_swept_dept_reduces_the_pool(cfg, sheets):
+    """A cost reduction in an administrative dept lowers what is charged out."""
+    lk, _, base, _ = _base(cfg, _with_credited_admin_dept(sheets))
+    oh = P.sweep_overhead(cfg, base, lk)
+
+    assert oh["Allocation"].sum() == pytest.approx(0.0)   # still zero-sum
+
+    rev = oh[oh["Percentage"] == 1.0].set_index("New Dept")["Allocation"]
+    # Admin One's cost is reversed out; Admin Two's credit is reversed back in.
+    assert rev.to_dict() == pytest.approx({"Admin One": -100.0, "Admin Two": 40.0})
+
+    recv = oh[oh["Percentage"] != 1.0].set_index("New Dept")
+    # 100 of cost less the 40 credited = 60 charged out, not 100.
+    assert recv["Allocation"].to_dict() == pytest.approx({"Rev One": 30.0, "Rev Two": 30.0})
+    assert (recv["Amount"] == 60.0).all()
+
+
+def test_pool_is_the_charged_out_side_not_the_negative_rows(cfg, sheets):
+    """The reported pool must not skip a swept dept whose reversal is positive.
+
+    Counting "the negative rows" reads Admin Two's +40 reversal as if it were a
+    charge-out and reports 100 — the pool before its credit.
+    """
+    lk, resolved, base, rejects = _base(cfg, _with_credited_admin_dept(sheets))
+    oh = P.sweep_overhead(cfg, base, lk)
+    recon = P.validate(cfg, resolved, base, rejects, lk, oh)
+
+    assert recon.ok
+    assert recon.overhead_pool == pytest.approx(60.0)
+    assert recon.overhead_pool == pytest.approx(
+        float(oh.loc[oh["Percentage"] != 1.0, "Allocation"].sum()))
 
 
 # --- output contract -------------------------------------------------------
@@ -598,16 +771,26 @@ def test_reconciles_to_the_v05_workbook():
     wb = wb[wb["date"].notna()]
 
     assert recon.ok and not len(rejects)
-    assert len(out) == len(wb) == 3047
     assert list(P._final_frame(out).columns) == list(wb.columns)
     assert round(float(out["Allocation"].sum()), 2) == round(float(wb["Allocation"].sum()), 2)
 
-    # The overhead block: same 31 rows, same pool, still zero-sum.
+    # The workbook keeps a row for every receiving department whether or not it
+    # got anything; the engine leaves the empty ones out (see
+    # drop_empty_allocations). Parity is therefore on the rows that carry money,
+    # plus the lines the engine protects: 10 GL lines allocate nothing at all,
+    # and their single empty row is kept so the line still appears in the
+    # snapshot rather than vanishing from it.
+    wb_paying = wb[wb["Allocation"].round(2) != 0]
+    assert len(wb) == 3047 and len(wb_paying) == 2402
+    kept_empty = out[out["Allocation"].round(2) == 0]
+    assert len(kept_empty) == 10
+    assert kept_empty[P._GL_ID].nunique() == 10, "each is a line with nothing else"
+    assert len(out) == len(wb_paying) + len(kept_empty)
+
+    # The overhead block: same pool, still zero-sum.
     oh = out[out[P._GL_ID].isna()]
-    assert len(oh) == 31
     assert recon.overhead_pool == pytest.approx(4019660640.52, abs=0.01)
     assert float(oh["Allocation"].sum()) == pytest.approx(0.0, abs=0.01)
-
     # Every (line, receiving dept) figure agrees with the workbook.
     def by_dept(df, col):
         return df.groupby(df[col].astype(str).str.strip())["Allocation"].sum().round(2)
@@ -862,3 +1045,509 @@ def test_sweep_rows_carry_a_department_code(cfg, sheets):
     reversal = oh[oh["Percentage"] == 1.0].iloc[0]
     assert reversal["Dept Code"] == "A1"                    # Admin One in the fixture
     assert reversal["PC"] == _ADMIN
+
+
+# --- fixed split factors live in their own global table ---------------------
+def _seed_allocation(engine, period_date, rows):
+    """Write ALLOCATION rows for one period straight into basis_allocation."""
+    from sqlalchemy.orm import sessionmaker
+    from models.cost_distribution import BasisAllocation
+    from cost_distribution.periods import now_jakarta
+    Session = sessionmaker(bind=engine, future=True)
+    now = now_jakarta()
+    with Session() as s:
+        s.bulk_insert_mappings(BasisAllocation, [
+            {**r, "period": period_date, "created_at": now, "updated_at": now}
+            for r in rows
+        ])
+        s.commit()
+
+
+_JUL_FIXED = [
+    {"distribution": "Lab Distribution", "basis": "Fixed",
+     "account_name": "Salary Expense", "new_dept": "Rev One", "percentage": 0.6},
+    {"distribution": "Lab Distribution", "basis": "Fixed",
+     "account_name": "Salary Expense", "new_dept": "Rev Two", "percentage": 0.4},
+    {"distribution": "Corporate Services", "basis": "Fixed",
+     "account_name": None, "new_dept": "Rev One", "percentage": 1.0},
+]
+_JUL_DERIVED = [
+    {"distribution": "FTE - All", "basis": "basis_fte",
+     "account_name": None, "new_dept": d, "percentage": p}
+    for d, p in [("Admin One", 0.25), ("Admin Two", 0.25),
+                 ("Rev One", 0.5), ("Rev Two", 0.0)]
+]
+
+
+def test_import_fixed_takes_only_the_fixed_rows(cost_engine):
+    from load.cost_distribution_basis import import_fixed_from_allocation, read_fixed_from_db
+
+    _seed_allocation(cost_engine, date(2026, 7, 1), _JUL_FIXED + _JUL_DERIVED)
+    n = import_fixed_from_allocation("JUL-2026", cost_engine)
+
+    assert n == len(_JUL_FIXED)
+    fixed = read_fixed_from_db(cost_engine)
+    assert set(fixed["Distribution"]) == {"Lab Distribution", "Corporate Services"}
+    assert set(fixed["Basis"]) == {"Fixed"}
+    # Lab Distribution is the one method that splits per account.
+    lab = fixed[fixed["Distribution"] == "Lab Distribution"]
+    assert set(lab["Account Name"]) == {"Salary Expense"}
+    assert lab["Percentage"].sum() == pytest.approx(1.0)
+
+
+def test_import_fixed_replaces_rather_than_appends(cost_engine):
+    from load.cost_distribution_basis import import_fixed_from_allocation, read_fixed_from_db
+
+    _seed_allocation(cost_engine, date(2026, 7, 1), _JUL_FIXED + _JUL_DERIVED)
+    import_fixed_from_allocation("JUL-2026", cost_engine)
+    import_fixed_from_allocation("JUL-2026", cost_engine)
+
+    assert len(read_fixed_from_db(cost_engine)) == len(_JUL_FIXED)
+
+
+def test_import_fixed_without_fixed_rows_raises(cost_engine):
+    from load.cost_distribution_basis import import_fixed_from_allocation
+
+    _seed_allocation(cost_engine, date(2026, 8, 1), _JUL_DERIVED)
+    with pytest.raises(ValueError, match="No Fixed rows"):
+        import_fixed_from_allocation("AUG-2026", cost_engine)
+
+
+def test_latest_allocation_period_carries_the_previous_month(cost_engine):
+    from load.cost_distribution_basis import latest_allocation_period
+
+    _seed_allocation(cost_engine, date(2026, 7, 1), _JUL_FIXED)
+    assert latest_allocation_period(cost_engine, before="AUG-2026") == date(2026, 7, 1)
+    # Nothing earlier than the first month itself.
+    assert latest_allocation_period(cost_engine, before="JUL-2026") is None
+
+
+def test_a_month_with_no_previous_allocation_rebuilds_from_fixed(cfg):
+    """The whole point: fixed splits plus this month's FTE, no prior month.
+
+    With no roster to carry, the receiving departments come from the headcount
+    register itself.
+    """
+    from cost_distribution.basis import recompute_allocation
+
+    fixed = pd.DataFrame([
+        {"Distribution": "Lab Distribution", "Account Name": "Salary Expense",
+         "New Dept": "Rev One", "Percentage": 0.6, "Basis": "Fixed"},
+        {"Distribution": "Lab Distribution", "Account Name": "Salary Expense",
+         "New Dept": "Rev Two", "Percentage": 0.4, "Basis": "Fixed"},
+    ])
+    fte = pd.DataFrame([
+        {"Dept": "Rev One", "HC": 3, "Location": "Head Office", "Location Detail": "Tower B"},
+        {"Dept": "Rev Two", "HC": 1, "Location": "Head Office", "Location Detail": "Tower B"},
+    ])
+    rev = pd.DataFrame(columns=["Div", "Percentage Certification Services",
+                                "Percentage HO", "Percentage All"])
+
+    refreshed = recompute_allocation(cfg, fixed, fte, rev)
+
+    # Fixed rows pass through untouched...
+    lab = refreshed[refreshed["Distribution"] == "Lab Distribution"]
+    assert len(lab) == 2
+    assert lab["Percentage"].sum() == pytest.approx(1.0)
+    # ...and FTE - All is derived from the register, 3:1.
+    fte_all = refreshed[refreshed["Distribution"] == "FTE - All"].set_index("New Dept")
+    assert fte_all.loc["Rev One", "Percentage"] == pytest.approx(0.75)
+    assert fte_all.loc["Rev Two", "Percentage"] == pytest.approx(0.25)
+    assert set(refreshed[refreshed["Distribution"] == "FTE - All"]["Basis"]) == {"basis_fte"}
+
+
+def test_a_carried_roster_keeps_departments_that_drop_to_zero(cfg):
+    """A dept with no headcount this month must still appear, at 0%.
+
+    That is the one thing FTE alone cannot say, so the roster is carried from the
+    previous month's ALLOCATION.
+    """
+    from cost_distribution.basis import recompute_allocation
+
+    carried_roster = pd.DataFrame([
+        {"Distribution": "FTE - All", "Account Name": None, "New Dept": d,
+         "Percentage": 0.25, "Basis": "basis_fte"}
+        for d in ("Admin One", "Admin Two", "Rev One", "Rev Two")
+    ])
+    fte = pd.DataFrame([
+        {"Dept": "Rev One", "HC": 3, "Location": "Head Office", "Location Detail": "Tower B"},
+        {"Dept": "Rev Two", "HC": 1, "Location": "Head Office", "Location Detail": "Tower B"},
+    ])
+    rev = pd.DataFrame(columns=["Div", "Percentage Certification Services",
+                                "Percentage HO", "Percentage All"])
+
+    refreshed = recompute_allocation(cfg, carried_roster, fte, rev)
+
+    fte_all = refreshed[refreshed["Distribution"] == "FTE - All"].set_index("New Dept")
+    assert list(fte_all.index) == ["Admin One", "Admin Two", "Rev One", "Rev Two"]
+    assert fte_all.loc["Admin One", "Percentage"] == 0.0
+    assert fte_all.loc["Rev One", "Percentage"] == pytest.approx(0.75)
+
+
+def test_a_department_new_to_the_basis_is_added_to_the_roster(cfg):
+    """A dept with headcount but no roster row must still receive its share.
+
+    AUG-2026: System Certification Services had no headcount in July, so it was
+    missing from the roster it inherited, and its 8 of 285 heads were divided into
+    the denominator and then dropped — FTE - All summed to 0.97193 and the run
+    failed reconciliation.
+    """
+    from cost_distribution.basis import recompute_allocation
+
+    roster = pd.DataFrame([
+        {"Distribution": "FTE - All", "Account Name": None, "New Dept": d,
+         "Percentage": 0.5, "Basis": "basis_fte"}
+        for d in ("Rev One", "Rev Two")
+    ])
+    fte = pd.DataFrame([
+        {"Dept": "Rev One", "HC": 5, "Location": "Head Office", "Location Detail": "Tower B"},
+        {"Dept": "Rev Two", "HC": 5, "Location": "Head Office", "Location Detail": "Tower B"},
+        # New this month, and absent from the roster.
+        {"Dept": "Newcomer", "HC": 10, "Location": "Head Office", "Location Detail": "Tower B"},
+    ])
+    rev = pd.DataFrame(columns=["Div", "Percentage Certification Services",
+                                "Percentage HO", "Percentage All"])
+
+    fte_all = (recompute_allocation(cfg, roster, fte, rev)
+               .query("Distribution == 'FTE - All'").set_index("New Dept"))
+
+    assert "Newcomer" in fte_all.index
+    assert fte_all.loc["Newcomer", "Percentage"] == pytest.approx(0.5)
+    assert fte_all["Percentage"].sum() == pytest.approx(1.0), "shares must still sum to 1"
+
+
+def test_a_zero_share_department_stays_out_of_the_roster(cfg):
+    """The opposite case: a method that names a subset on purpose keeps it.
+
+    ``Revenue - System Certification Services`` covers 7 of the 13 divisions; the
+    other six sit at 0.000000 in its column and must not be padded in.
+    """
+    from cost_distribution.basis import recompute_allocation
+
+    roster = pd.DataFrame([
+        {"Distribution": "Revenue", "Account Name": None, "New Dept": "Rev One",
+         "Percentage": 1.0, "Basis": "basis_rev"},
+    ])
+    rev = pd.DataFrame([
+        {"Div": "Rev One", "Percentage Certification Services": 0.0,
+         "Percentage HO": 0.0, "Percentage All": 1.0},
+        {"Div": "Rev Two", "Percentage Certification Services": 0.0,
+         "Percentage HO": 0.0, "Percentage All": 0.0},
+    ])
+    fte = pd.DataFrame(columns=["Dept", "HC", "Location", "Location Detail"])
+
+    revenue = (recompute_allocation(cfg, roster, fte, rev)
+               .query("Distribution == 'Revenue'"))
+
+    assert list(revenue["New Dept"]) == ["Rev One"]
+
+
+# --- the database is the record, the workbook a reference copy ---------------
+def test_a_fully_db_driven_run_never_opens_the_workbook(cfg, sheets, monkeypatch):
+    """With GL and basis both from MySQL the file has nothing left to supply.
+
+    A monthly run must not depend on a workbook being present, current, or even
+    readable.
+    """
+    from load import cost_distribution_basis, cost_distribution_db, cost_distribution_gl
+
+    def boom(*a, **k):
+        raise AssertionError("the workbook must not be read on a fully DB-driven run")
+
+    empty_fte = pd.DataFrame(columns=["Dept", "HC", "Location", "Location Detail"])
+    empty_rev = pd.DataFrame(columns=["Div", "Percentage Certification Services",
+                                      "Percentage HO", "Percentage All"])
+
+    monkeypatch.setattr(P, "extract", boom)
+    monkeypatch.setattr(cost_distribution_db, "get_cost_engine", lambda: None)
+    monkeypatch.setattr(cost_distribution_gl, "read_gl_from_db",
+                        lambda period, engine: sheets["GL"])
+    monkeypatch.setattr(cost_distribution_basis, "read_basis_from_db",
+                        lambda period, engine, optional=None: {
+                            "PC": sheets["PC"], "COA": sheets["COA"],
+                            "LOGIC": sheets["LOGIC"], "ALLOCATION": sheets["ALLOCATION"],
+                            "FTE": empty_fte, "REV": empty_rev})
+
+    no_file = replace(cfg, input_path="/nonexistent/never-read.xlsx")
+    out, rejects, recon = P.run(no_file, dry_run=True, period="JUL-2026",
+                                gl_from_db=True, basis_from_db=True)
+
+    assert recon.ok
+    assert recon.allocated_total == pytest.approx(recon.source_total)
+
+
+def test_a_workbook_that_cannot_be_written_does_not_fail_a_saved_run(cfg, sheets, tmp_path):
+    """The reference copy must not stand between a validated result and the DB.
+
+    AUG-2026: openpyxl died with [Errno 60] mid-save and took the whole run down,
+    snapshot included, though every figure had already validated.
+    """
+    lk, resolved, base, rejects = _base(cfg, sheets)
+    recon = P.validate(cfg, resolved, base, rejects, lk, P.sweep_overhead(cfg, base, lk))
+
+    blocker = tmp_path / "not-a-directory"
+    blocker.write_text("x")
+    unwritable = replace(cfg, output_path=str(blocker / "Distribution_output.xlsx"))
+
+    # Snapshot written -> the file is a missing reference copy, not a failed run.
+    assert P._write_reference_workbook(unwritable, base, rejects, recon,
+                                       tolerate=True, period="JUL-2026") is False
+
+    # Nothing else written -> the run produced nothing, so it must still fail.
+    with pytest.raises(OSError):
+        P._write_reference_workbook(unwritable, base, rejects, recon,
+                                    tolerate=False, period="JUL-2026")
+
+
+def test_the_workbook_is_written_when_it_can_be(cfg, sheets, tmp_path):
+    lk, resolved, base, rejects = _base(cfg, sheets)
+    recon = P.validate(cfg, resolved, base, rejects, lk, P.sweep_overhead(cfg, base, lk))
+    out_path = tmp_path / "out" / "Distribution_output.xlsx"
+
+    assert P._write_reference_workbook(replace(cfg, output_path=str(out_path)),
+                                       base, rejects, recon, tolerate=True) is True
+    assert out_path.exists()
+
+
+# --- "All Account": the split holds for every account ------------------------
+def _alloc_with(rows):
+    return pd.DataFrame(rows, columns=["Distribution", "Account Name", "New Dept", "Percentage"])
+
+
+def test_all_account_distributes_exactly_like_a_blank_account_name(cfg, sheets):
+    """The label states intent; it must not change a single figure.
+
+    Only Lab Distribution keys on the account name, so for every other method the
+    column is documentation — blank and "All Account" have to allocate identically.
+    """
+    blank = dict(sheets)
+    blank["ALLOCATION"] = _alloc_with([
+        ("FTE - All", None, "Admin One", 0.25), ("FTE - All", None, "Admin Two", 0.25),
+        ("FTE - All", None, "Rev One", 0.25), ("FTE - All", None, "Rev Two", 0.25),
+    ])
+    labelled = dict(sheets)
+    labelled["ALLOCATION"] = _alloc_with([
+        ("FTE - All", "All Account", "Admin One", 0.25),
+        ("FTE - All", "All Account", "Admin Two", 0.25),
+        ("FTE - All", "All Account", "Rev One", 0.25),
+        ("FTE - All", "All Account", "Rev Two", 0.25),
+    ])
+
+    _, _, base_blank, _ = _base(cfg, blank)
+    _, _, base_labelled, _ = _base(cfg, labelled)
+
+    assert base_blank["Allocation"].sum() == pytest.approx(base_labelled["Allocation"].sum())
+    assert (sorted(zip(base_blank["New Dept"], base_blank["Allocation"]))
+            == sorted(zip(base_labelled["New Dept"], base_labelled["Allocation"])))
+
+
+def test_all_account_on_lab_distribution_is_rejected(cfg, sheets):
+    """Lab Distribution splits per account, so the wildcard there is a mistake.
+
+    Left to the join it would look for an account literally called "All Account",
+    match nothing, and quietly send those lines to rejects.
+    """
+    bad = dict(sheets)
+    bad["ALLOCATION"] = _alloc_with([
+        ("Lab Distribution", "All Account", "Rev One", 1.0),
+    ])
+    with pytest.raises(ValueError, match="not a valid Account Name"):
+        P.build_lookups(cfg, bad)
+
+
+# --- the output leaves out rows that allocate nothing -------------------------
+def _alloc_frame(rows):
+    import pandas as pd
+    return pd.DataFrame(rows, columns=["gl_line_id", "Percentage", "Allocation"])
+
+
+def test_rows_that_allocate_nothing_are_left_out():
+    from cost_distribution.pipeline import drop_empty_allocations
+    out = drop_empty_allocations(_alloc_frame([
+        (1, 0.6, 600.0), (1, 0.4, 400.0), (1, 0.0, 0.0),
+    ]))
+    assert len(out) == 2
+    assert out["Allocation"].sum() == 1000.0
+
+
+def test_a_rounded_to_zero_percentage_that_still_carries_money_survives():
+    """Only a row that is empty on *both* counts goes."""
+    from cost_distribution.pipeline import drop_empty_allocations
+    out = drop_empty_allocations(_alloc_frame([(1, 1.0, 999.0), (1, 0.0, 0.01)]))
+    assert len(out) == 2
+
+
+def test_a_gl_line_never_disappears_from_the_snapshot():
+    """Where every row of a line is empty the lot is kept, so the line stays
+    accounted for and traceable back to the ledger."""
+    from cost_distribution.pipeline import drop_empty_allocations
+    out = drop_empty_allocations(_alloc_frame([(7, 0.0, 0.0), (7, 0.0, 0.0)]))
+    assert len(out) == 2
+    assert set(out["gl_line_id"]) == {7}
+
+
+def test_an_overhead_row_has_no_line_to_protect_it():
+    """Sweep rows carry no gl_line_id; an empty one is simply dropped."""
+    import pandas as pd
+    from cost_distribution.pipeline import drop_empty_allocations
+    out = drop_empty_allocations(_alloc_frame([
+        (None, 0.5, 50.0), (None, 0.0, 0.0),
+    ]))
+    assert len(out) == 1
+    assert out.iloc[0]["Allocation"] == 50.0
+
+
+def test_nothing_is_dropped_when_every_row_pays():
+    from cost_distribution.pipeline import drop_empty_allocations
+    frame = _alloc_frame([(1, 0.5, 50.0), (1, 0.5, 50.0)])
+    assert len(drop_empty_allocations(frame)) == 2
+
+
+# --- REV percentages are derived from Amount, not typed in --------------------
+def _rev_frame(rows):
+    return pd.DataFrame(rows, columns=[
+        "Div", "PC", "Location", "Amount",
+        "Percentage All", "Percentage HO", "Percentage Certification Services"])
+
+
+def _rev_fixture():
+    return _rev_frame([
+        ("IMS",        "Auditing Indonesia",  "Head Office", 800.0, 0, 0, 0),
+        ("Inspection", "PTE ID Inspection",   "Head Office", 200.0, 0, 0, 0),
+        ("CTS Lab",    "TES Indonesia Lab 1", "Laboratory", 1000.0, 0, 0, 0),
+    ])
+
+
+def test_each_revenue_percentage_is_a_share_of_its_own_scope():
+    from cost_distribution.basis import recompute_revenue_percentages
+    out = recompute_revenue_percentages(load_config(), _rev_fixture())
+
+    # All: over every division.
+    assert list(out["Percentage All"]) == [0.4, 0.1, 0.5]
+    # HO: over the head-office two only, so the lab gets nothing.
+    assert list(out["Percentage HO"]) == [0.8, 0.2, 0.0]
+    # Certification Services: Auditing Indonesia only.
+    assert list(out["Percentage Certification Services"]) == [1.0, 0.0, 0.0]
+
+
+@pytest.mark.parametrize("column", [
+    "Percentage All", "Percentage HO", "Percentage Certification Services"])
+def test_every_percentage_column_sums_to_one(column):
+    from cost_distribution.basis import recompute_revenue_percentages
+    out = recompute_revenue_percentages(load_config(), _rev_fixture())
+    assert out[column].sum() == pytest.approx(1.0)
+
+
+def test_a_month_with_no_revenue_is_left_exactly_as_stored():
+    """Writing zeros would make the method's ALLOCATION sum to 0, and that
+    month's cost on it would go unallocated — the Tower B/G failure."""
+    from cost_distribution.basis import recompute_revenue_percentages
+    rev = _rev_frame([
+        ("IMS",     "Auditing Indonesia",  "Head Office", 0.0, 0.6, 0.6, 1.0),
+        ("CTS Lab", "TES Indonesia Lab 1", "Laboratory",  0.0, 0.4, 0.0, 0.0),
+    ])
+    out = recompute_revenue_percentages(load_config(), rev)
+    assert list(out["Percentage All"]) == [0.6, 0.4], "stored values must survive"
+
+
+def test_a_scope_that_earned_nothing_keeps_its_stored_column():
+    """Only the empty scope is skipped; the others are still recomputed."""
+    from cost_distribution.basis import recompute_revenue_percentages
+    rev = _rev_frame([
+        # Nobody in Auditing Indonesia earned anything this month.
+        ("IMS",     "Auditing Indonesia",  "Head Office",    0.0, 0, 0, 0.7),
+        ("CTS Lab", "TES Indonesia Lab 1", "Laboratory",  1000.0, 0, 0, 0.3),
+    ])
+    out = recompute_revenue_percentages(load_config(), rev)
+    assert list(out["Percentage Certification Services"]) == [0.7, 0.3]  # untouched
+    assert list(out["Percentage All"]) == [0.0, 1.0]                     # recomputed
+
+
+# --- revenue takes its department and reporting line from sales ---------------
+def _revenue_out():
+    """Two revenue rows as the cost engine resolves them: one raised by a
+    representative office, one ordinary."""
+    return pd.DataFrame([
+        {"Ref No.": "INV-1", "Code": "4121-10-000", "Allocation": 100.0,
+         "Dept": "Medan Representative Office", "New Dept": "Medan Representative Office",
+         "Div": "Medan Representative Office", "PC": "Medan Representative Office",
+         "New Dept Code": "D08", "Reporting Code": "002",
+         "Reporting Account Name": "Sales revenues third parties outside Germany",
+         "Reporting Account": "002 Sales revenues third parties outside Germany"},
+        {"Ref No.": "INV-2", "Code": "4111-10-000", "Allocation": 50.0,
+         "Dept": "CTS Laboratory", "New Dept": "CTS Laboratory",
+         "Div": "CTS Laboratory", "PC": "TES Indonesia Lab 1",
+         "New Dept Code": "D041", "Reporting Code": "005",
+         "Reporting Account Name": "Sales revenues intercompany Germany",
+         "Reporting Account": "005 Sales revenues intercompany Germany"},
+        # A cost row, which must be left completely alone.
+        {"Ref No.": "JV-9", "Code": "6601-00-000", "Allocation": 70.0,
+         "Dept": "Head Quarter", "New Dept": "CTS Laboratory", "Div": "CTS Laboratory",
+         "PC": "TES Indonesia Lab 1", "New Dept Code": "D041", "Reporting Code": "300",
+         "Reporting Account Name": "Rent", "Reporting Account": "300 Rent"},
+    ])
+
+
+def _sales_rows():
+    return pd.DataFrame([
+        {"ref_no": "INV-1", "account_code": "4121-10-000", "subtotal": 100.0,
+         "dept": "Integrated Management System", "dept_div": "Integrated Management System",
+         "pc": "Auditing Indonesia", "dept_code": "D010",
+         "reporting_line": "Sales revenues third parties outside Germany"},
+        {"ref_no": "INV-2", "account_code": "4111-10-000", "subtotal": 50.0,
+         "dept": "CTS Laboratory", "dept_div": "CTS Laboratory",
+         "pc": "TES Indonesia Lab 1", "dept_code": "D041",
+         "reporting_line": "Sales revenues intercompany outside Germany"},
+    ])
+
+
+def _rl_rows():
+    return pd.DataFrame([
+        {"reporting_line_name": "Sales revenues third parties outside Germany",
+         "Reporting Line": "002"},
+        {"reporting_line_name": "Sales revenues intercompany outside Germany",
+         "Reporting Line": "006"},
+    ])
+
+
+def test_a_representative_office_sale_is_credited_to_the_earning_department():
+    out = P.apply_sales_attribution(_revenue_out(), _sales_rows(), _rl_rows())
+    row = out.iloc[0]
+    assert row["New Dept"] == "Integrated Management System"
+    assert row["PC"] == "Auditing Indonesia"
+    assert row["New Dept Code"] == "D010"
+    # The invoice's own wording survives for audit.
+    assert row["Dept"] == "Medan Representative Office"
+
+
+def test_the_reporting_line_follows_the_customer_not_the_account():
+    """COA keys on the account alone, so every 4111-xx reads 'intercompany
+    Germany'; a sale to Malaysia is intercompany *outside* Germany."""
+    out = P.apply_sales_attribution(_revenue_out(), _sales_rows(), _rl_rows())
+    row = out.iloc[1]
+    assert row["Reporting Account Name"] == "Sales revenues intercompany outside Germany"
+    assert row["Reporting Code"] == "006"
+    assert row["Reporting Account"] == "006 Sales revenues intercompany outside Germany"
+
+
+def test_cost_rows_are_left_untouched():
+    before = _revenue_out()
+    out = P.apply_sales_attribution(before, _sales_rows(), _rl_rows())
+    assert out.iloc[2].equals(before.iloc[2])
+
+
+def test_amounts_are_never_touched():
+    before = _revenue_out()
+    out = P.apply_sales_attribution(before, _sales_rows(), _rl_rows())
+    assert out["Allocation"].sum() == before["Allocation"].sum()
+
+
+def test_a_revenue_row_with_no_counterpart_keeps_what_it_had():
+    sales = _sales_rows().iloc[1:]          # INV-1 is missing
+    out = P.apply_sales_attribution(_revenue_out(), sales, _rl_rows())
+    assert out.iloc[0]["New Dept"] == "Medan Representative Office"
+
+
+def test_no_sales_rows_at_all_changes_nothing():
+    before = _revenue_out()
+    assert P.apply_sales_attribution(before, pd.DataFrame(), _rl_rows()).equals(before)

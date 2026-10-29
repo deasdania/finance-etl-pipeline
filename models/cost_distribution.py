@@ -1,5 +1,5 @@
 """
-Cost Distribution Database (cost_distribution_db) — Models
+Distribution Database (`distribution`) — Models
 
 Destination database for the Automated Cost Distribution engine (see
 ``cost_distribution/pipeline.py``). Parallel to the finance/source databases: a
@@ -169,6 +169,10 @@ class BasisCOA(CostDistributionBase, _RefMixin):
     reporting_code = Column(String(50), nullable=True, index=True)
     reporting_line = Column(String(200), nullable=True)
     reporting_account = Column(String(260), nullable=True)
+    # Sales distribution's first key: "Sales revenues" or "Other operating
+    # income". Set on the revenue accounts only — a cost account has no income
+    # type, and leaving it NULL is what keeps it out of the sales run.
+    income_type = Column(String(100), nullable=True, index=True)
 
 
 class BasisRL(CostDistributionBase, _RefMixin):
@@ -186,6 +190,13 @@ class BasisRL(CostDistributionBase, _RefMixin):
     reporting_line_name = Column(String(200), nullable=True)
     reporting_code = Column(String(50), nullable=True, index=True)
     description = Column(String(300), nullable=True)
+
+    # Sales distribution resolves a reporting line from these three together:
+    # what was sold (income_type), to whom (classification) and where (location).
+    # Only the lines sales can land on carry them; the rest stay NULL.
+    income_type = Column(String(100), nullable=True, index=True)
+    classification = Column(String(100), nullable=True, index=True)
+    location = Column(String(100), nullable=True, index=True)
 
 
 class BasisLogic(CostDistributionBase, _RefMixin):
@@ -216,6 +227,32 @@ class BasisAllocation(CostDistributionBase, _PeriodMixin):
     new_dept = Column(String(200), nullable=True, index=True)
     # High precision: FTE/Revenue shares are repeating decimals that must sum to
     # exactly 1 per method, or the allocation no longer ties out to source.
+    percentage = Column(Numeric(30, 20), nullable=True)
+
+
+class BasisFixed(CostDistributionBase, _RefMixin):
+    """Hand-maintained split factors (the ``Fixed`` basis) — policy, no period.
+
+    ``FTE - *`` and ``Revenue - *`` percentages are recomputed from that month's
+    headcount and revenue, but the rest of the methods — Lab Distribution,
+    Corporate Services, Surabaya Distribution, PE Product Distribution, Bank
+    Administrative, Corporate Finance — are stated by hand and carry over from
+    month to month unchanged. Holding them here instead of in each month's
+    ``basis_allocation`` means a new month needs no previous month to exist: the
+    fixed rows come from this table and only the derived ones are computed.
+
+    Edit a percentage here and it applies from the next rebuild onward; a month
+    already rebuilt keeps what its ``basis_allocation`` holds until rebuilt again.
+    """
+    __tablename__ = "basis_fixed"
+    distribution = Column(String(100), nullable=True, index=True)  # method
+    # The account the split is stated for. ``Lab Distribution`` is the one method
+    # that joins on it, naming a different account per row; every other method
+    # applies to whatever the LOGIC rule routed to it and says so with the
+    # "All Account" label (blank means the same thing on rows written before it).
+    account_name = Column(String(200), nullable=True, index=True)
+    new_dept = Column(String(200), nullable=True, index=True)
+    # Same precision as basis_allocation — these values are copied into it.
     percentage = Column(Numeric(30, 20), nullable=True)
 
 
@@ -285,5 +322,135 @@ class PeriodClose(CostDistributionBase):
     __tablename__ = "period_close"
     period = Column(Date, primary_key=True)  # month anchored at the 1st, e.g. 2026-04-01
     status = Column(String(10), nullable=False, default="closed")  # closed
+    # Stamped in WIB by a BEFORE INSERT/UPDATE trigger whenever the row becomes
+    # `closed`, so a period closed by hand from a SQL client is recorded too (see
+    # migration b8d3f5027ce1). An explicit value from the statement wins, which
+    # is what keeps close_period()'s own now_jakarta() stamp.
     closed_at = Column(DateTime, nullable=True)
     note = Column(String(300), nullable=True)
+
+
+# ---------------------------------------------------------------------------
+# Sales distribution
+# ---------------------------------------------------------------------------
+class BasisLocation(CostDistributionBase, _RefMixin):
+    """Counterparty master (workbook sheet ``location``) — policy, no period.
+
+    Answers the two questions the reporting line needs about a customer: is it a
+    third party or another TÜV company (``classification``), and is it in Germany
+    or outside it (``country``).
+
+    It is an **exceptions** list, not a census. The ordinary Indonesian customer
+    is a third party outside Germany and is not listed; only counterparties that
+    read differently are. A contact absent from here therefore takes the default
+    rather than failing — see ``sales_distribution.DEFAULT_CLASSIFICATION``.
+    """
+    __tablename__ = "basis_location"
+    contact_id = Column(String(50), nullable=True, index=True)
+    contact_name = Column(String(200), nullable=True, index=True)
+    # The sheet's own vocabulary ("General" / "Interbranch"), translated to the
+    # reporting line's ("third parties" / "intercompany") on read.
+    classification = Column(String(100), nullable=True)
+    country = Column(String(100), nullable=True)
+
+
+class BasisService(CostDistributionBase, _RefMixin):
+    """Service catalogue (workbook sheet ``services``) — policy, no period.
+
+    Maps a service code to the department that delivers it. Needed because an
+    invoice raised by a *representative office* names the office, which is a
+    place rather than a profit centre: the sale belongs to whichever department
+    actually performs the service, and only the service says which that is.
+
+    For every other invoice the department code is the authority and this table
+    is not consulted — it agrees with the invoice on only 80 of 881 such lines,
+    so using it everywhere would move revenue to the wrong department.
+    """
+    __tablename__ = "basis_service"
+    service_code = Column(String(50), nullable=True, index=True)
+    service_name = Column(String(200), nullable=True)
+    # The department is held as its *code*, resolved once when the catalogue is
+    # seeded. The sheet names it in prose, and for the labs it names the service
+    # rather than the department ("CTS Lab (Sample Analysis )"), so the name is
+    # never read back — basis_pc keyed on this code is the one authority on what
+    # a department is called.
+    dept_code = Column(String(50), nullable=True, index=True)
+    # What the sheet stated, kept for audit only.
+    dept_div = Column(String(200), nullable=True)
+    pc = Column(String(200), nullable=True)
+
+
+class SalesDistribution(CostDistributionBase):
+    """Sales revenue resolved to its reporting line and profit centre.
+
+    One row per invoice **service line** — the grain ``accounting.sales_invoice``
+    already has once its tax and discount rows are set aside. Nothing is split
+    across departments here: a sale belongs to the department that made it, so
+    this "distribution" resolves attributes rather than apportioning an amount.
+    That is why there is no percentage or allocation column.
+
+    Each run fully replaces the periods it covers, so it is safe to re-run.
+    """
+
+    __tablename__ = "sales_distribution"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    run_id = Column(Integer, nullable=True, index=True)
+    period = Column(Date, nullable=True, index=True)  # month anchored at the 1st
+
+    # Which feed the row came from — "sales_invoice" or "sales_return". A return
+    # carries negative figures, so the sign already says it; the column says it
+    # without arithmetic.
+    type = Column(String(50), nullable=True, index=True)
+
+    # --- straight from the invoice line ---
+    date = Column(Date, nullable=True, index=True)
+    ref_no = Column(String(100), nullable=True, index=True)
+    contact = Column(String(200), nullable=True, index=True)
+    department = Column(String(200), nullable=True)   # as the invoice stated it
+    description = Column(Text, nullable=True)
+    service_code = Column(String(50), nullable=True, index=True)
+    service_name = Column(String(200), nullable=True)
+    account_code = Column(String(50), nullable=True, index=True)
+    account_name = Column(String(200), nullable=True)
+    dept_code = Column(String(50), nullable=True, index=True)
+    status = Column(String(50), nullable=True, index=True)
+    created_date = Column(Date, nullable=True)
+
+    # --- money: the line's own revenue, its VAT, and the two together ---
+    subtotal = Column(Numeric(18, 2), nullable=False, default=0)
+    vat = Column(Numeric(18, 2), nullable=False, default=0)
+    total = Column(Numeric(18, 2), nullable=False, default=0)
+
+    # --- resolved by the rules ---
+    income_type = Column(String(100), nullable=True, index=True)
+    classification = Column(String(100), nullable=True, index=True)
+    location = Column(String(100), nullable=True, index=True)
+    reporting_line = Column(String(200), nullable=True, index=True)
+    dept = Column(String(200), nullable=True, index=True)
+    dept_div = Column(String(200), nullable=True)
+    pc = Column(String(200), nullable=True, index=True)
+
+    # Traceability back to the invoice line this row was built from.
+    source_id = Column(String(100), nullable=True, index=True)
+    source_line_id = Column(String(100), nullable=True, index=True)
+
+    loaded_at = Column(DateTime, nullable=True)
+
+
+class SalesDistributionRun(CostDistributionBase):
+    """One row per sales distribution run — the reconciliation controls."""
+
+    __tablename__ = "sales_distribution_run"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    run_at = Column(DateTime, nullable=True, index=True)
+    period = Column(Date, nullable=True, index=True)
+
+    n_invoice_lines = Column(Integer, nullable=True)
+    n_output_rows = Column(Integer, nullable=True)
+    subtotal_total = Column(Numeric(20, 2), nullable=True)
+    vat_total = Column(Numeric(20, 2), nullable=True)
+    grand_total = Column(Numeric(20, 2), nullable=True)
+    # Lines the masters could not resolve; the run fails closed when non-zero.
+    n_unresolved = Column(Integer, nullable=True)

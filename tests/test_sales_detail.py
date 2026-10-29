@@ -223,3 +223,82 @@ def test_loading_the_listing_keeps_departments_it_does_not_contain():
         codes = set(conn.execute(sa.text("SELECT dept_code FROM department")).scalars())
     assert codes == {"A00", "D041", "D013"}      # the hand-added one survived
     assert report["surplus"] == ["D013"]         # and was reported, not hidden
+
+
+def _load_listing(engine, rows):
+    """Run the department loader against a stand-in table."""
+    import load.department_loader as dl
+    listing = pd.DataFrame({"DEPARTMENT NO": [c for c, _ in rows],
+                            "DEPARTMENT NAME": [n for _, n in rows]})
+    path = "/tmp/_dept_listing_stamps.tsv"
+    listing.to_csv(path, sep="\t", index=False)
+    original, dl._LEDGER_TABLES = dl._LEDGER_TABLES, []
+    try:
+        return dl.load_departments(path, engine)
+    finally:
+        dl._LEDGER_TABLES = original
+
+
+def _dept_engine():
+    import sqlalchemy as sa
+    from models.finance import Department
+    engine = sa.create_engine("sqlite:///:memory:")
+    Department.__table__.create(engine)
+    return engine
+
+
+def test_reloading_an_unchanged_listing_does_not_restamp_updated_at():
+    """`updated_at` means "when this changed", not "when the loader last ran".
+
+    The old loader re-merged every row every run, which stamped all 43
+    departments with one identical time and made the column useless.
+    """
+    import sqlalchemy as sa
+
+    engine = _dept_engine()
+    _load_listing(engine, [("A00", "Head Quarter"), ("D041", "CTS Laboratory")])
+    with engine.connect() as conn:
+        before = dict(conn.execute(sa.text(
+            "SELECT dept_code, updated_at FROM department")).all())
+
+    report = _load_listing(engine, [("A00", "Head Quarter"), ("D041", "CTS Laboratory")])
+
+    with engine.connect() as conn:
+        after = dict(conn.execute(sa.text(
+            "SELECT dept_code, updated_at FROM department")).all())
+    assert after == before, "an unchanged department must not be re-stamped"
+    assert report["unchanged"] == 2
+    assert report["added"] == [] and report["renamed"] == []
+
+
+def test_a_rename_moves_updated_at_but_keeps_created_at():
+    import sqlalchemy as sa
+
+    engine = _dept_engine()
+    _load_listing(engine, [("D041", "CTS Laboratory")])
+    with engine.connect() as conn:
+        created, updated = conn.execute(sa.text(
+            "SELECT created_at, updated_at FROM department WHERE dept_code='D041'")).one()
+
+    report = _load_listing(engine, [("D041", "CTS Lab (renamed)")])
+
+    with engine.connect() as conn:
+        name, created_after, updated_after = conn.execute(sa.text(
+            "SELECT dept_name, created_at, updated_at FROM department "
+            "WHERE dept_code='D041'")).one()
+    assert name == "CTS Lab (renamed)"
+    assert created_after == created, "created_at records the first insert and never moves"
+    assert updated_after >= updated
+    assert len(report["renamed"]) == 1 and report["unchanged"] == 0
+
+
+def test_a_new_department_is_stamped_on_both_columns():
+    import sqlalchemy as sa
+
+    engine = _dept_engine()
+    report = _load_listing(engine, [("A00", "Head Quarter")])
+    with engine.connect() as conn:
+        created, updated = conn.execute(sa.text(
+            "SELECT created_at, updated_at FROM department WHERE dept_code='A00'")).one()
+    assert created is not None and created == updated
+    assert report["added"] == ["A00"]

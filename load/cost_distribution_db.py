@@ -1,4 +1,4 @@
-"""Persist Automated Cost Distribution output to cost_distribution_db (MySQL).
+"""Persist Automated Cost Distribution output to the `distribution` DB (MySQL).
 
 Each run is an idempotent snapshot: the ``distribution`` table is fully replaced
 and a new ``distribution_run`` reconciliation row is written. The engine is built
@@ -18,7 +18,7 @@ from cost_distribution.periods import now_jakarta, period_to_date
 from models.cost_distribution import CostDistributionBase, Distribution, DistributionRun
 
 def get_cost_engine():
-    """Build the cost_distribution_db engine (COST_DB_URL wins if provided).
+    """Build the `distribution` engine (COST_DB_URL wins if provided).
 
     Env vars are read at call time so a ``load_dotenv`` in the caller takes
     effect regardless of import order.
@@ -31,7 +31,7 @@ def get_cost_engine():
         "port": int(os.getenv("COST_DB_PORT", "3306")),
         "user": os.getenv("COST_DB_USER", "your_user"),
         "password": os.getenv("COST_DB_PASSWORD", "your_password"),
-        "database": os.getenv("COST_DB_NAME", "cost_distribution_db"),
+        "database": os.getenv("COST_DB_NAME", "distribution"),
     }
     url = (
         f"mysql+mysqlconnector://{cfg['user']}:{cfg['password']}"
@@ -176,7 +176,7 @@ def load_to_db(out: pd.DataFrame, recon, cfg, recompute_basis: bool = False,
         # --period would otherwise skip the period lock entirely and overwrite a
         # closed month's snapshot; raising here rolls the whole load back.
         from load.cost_distribution_period import assert_periods_open
-        assert_periods_open(session, periods, "write cost_distribution_db")
+        assert_periods_open(session, periods, "write distribution")
 
         if periods:
             session.execute(

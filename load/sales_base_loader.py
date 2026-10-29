@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import logging
 from decimal import Decimal, InvalidOperation
-from typing import Any, Dict, Iterable, List
+from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from sqlalchemy import delete, tuple_
 from sqlalchemy.dialects.mysql import insert
 from sqlalchemy.orm import Session
+
+log = logging.getLogger(__name__)
 
 
 def _to_decimal(value: Any) -> Decimal:
@@ -252,6 +255,7 @@ def process_source_records(
     chunk_size: int = 500,
     context: str = "",
     gl_module_name: str | None = None,
+    latest_state_lookup: Optional[Callable[[Iterable[Any]], Dict[Any, Any]]] = None,
 ) -> Dict[str, Any]:
     """
     Generic process:
@@ -281,6 +285,23 @@ def process_source_records(
         if sid not in latest_state or _is_newer(ts, latest_state[sid][0]):
             latest_state[sid] = (ts, method, status)
 
+    # The batch is a *window* of callbacks, not a document's history. In a range
+    # run (--since/--until) the newest callback HERE can be an old one: a draft
+    # POST whose approval sits past the `until` bound, or an approved version of a
+    # document deleted afterwards. Acting on that reads the document backwards —
+    # a Jan-Aug backfill deleted 45 August invoices approved in September, and
+    # resurrected 2 that had been deleted in September.
+    #
+    # So the source, not the batch, decides a document's current state: where it
+    # holds a newer callback than this batch does, that one wins.
+    superseded_source_ids: set = set()
+    if latest_state and latest_state_lookup is not None:
+        for sid, state in (latest_state_lookup(latest_state.keys()) or {}).items():
+            if sid not in latest_state or not _is_newer(state[0], latest_state[sid][0]):
+                continue
+            latest_state[sid] = (state[0], (state[1] or "POST").upper(), state[2])
+            superseded_source_ids.add(sid)
+
     delete_source_ids = {sid for sid, (ts, method, status) in latest_state.items() if method == "DELETE"}
     # Only approved documents post to the ledger. A non-approved latest state
     # (draft) is removed like a delete so a document reverted to draft does not
@@ -294,13 +315,28 @@ def process_source_records(
     # Skip transforming/loading either set; remove both from the ledger below.
     skip_source_ids = delete_source_ids | non_approved_source_ids
 
+    # A superseded document the source still considers live is simply not this
+    # batch's to write: the rows it carries are an older version. Leave the ledger
+    # as the run that did see the newer callback left it — neither loaded from the
+    # stale version here, nor removed.
+    stale_source_ids = superseded_source_ids - skip_source_ids
+    if stale_source_ids:
+        log.warning(
+            "%s: %s document(s) left untouched — this batch holds a superseded "
+            "callback while the source has a newer one: %s",
+            context or "load",
+            len(stale_source_ids),
+            ", ".join(sorted(map(str, stale_source_ids))[:10]),
+        )
+
     all_rows: List[Dict[str, Any]] = []
     failed_records: List[Dict[str, Any]] = []
 
     for rec in source_records:
         # Documents whose latest state is DELETE or non-approved must not be
         # re-inserted; their existing rows are removed after the load step below.
-        if rec.get("source_id") in skip_source_ids:
+        # A stale document is left alone entirely — neither loaded nor removed.
+        if rec.get("source_id") in skip_source_ids or rec.get("source_id") in stale_source_ids:
             continue
         try:
             transformed_rows = transform_func(rec)
@@ -326,6 +362,7 @@ def process_source_records(
         "chunks": 0,
         "deleted_documents": 0,
         "skipped_non_approved": len(non_approved_source_ids),
+        "superseded_documents": len(stale_source_ids),
     }
 
     # A single extract can contain several callbacks for the same document (the

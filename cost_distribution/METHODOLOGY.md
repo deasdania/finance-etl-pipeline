@@ -142,7 +142,7 @@ make cost-check  P=JUL-2026     # same checks, writes nothing
 make cost-seed   P=AUG-2026     # step 1, a brand-new month
 make cost-close  P=JUL-2026 note="audit sign-off"
 make cost-reopen P=JUL-2026
-make migrate-cost               # apply pending cost_distribution_db migrations
+make migrate-cost               # apply pending `distribution` migrations
 ```
 
 ### Checks and repairs
@@ -178,7 +178,7 @@ the full functional specification.
 
 ## Editable basis in MySQL
 
-The reference basis can be maintained in `cost_distribution_db` instead of Excel,
+The reference basis can be maintained in the `distribution` DB instead of Excel,
 so it can be edited via SQL or a future app. There are two kinds:
 
 | Kind | Tables | Period? | Changes |

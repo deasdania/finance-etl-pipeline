@@ -18,12 +18,13 @@ from decimal import Decimal
 from typing import Dict
 
 import pandas as pd
-from sqlalchemy import delete
+from sqlalchemy import delete, func
 from sqlalchemy.orm import sessionmaker
 
 from cost_distribution.periods import now_jakarta, period_to_date
 from models.cost_distribution import (
-    BasisPC, BasisCOA, BasisLogic, BasisAllocation, BasisFTE, BasisREV, BasisRL,
+    BasisPC, BasisCOA, BasisLogic, BasisAllocation, BasisFixed, BasisFTE,
+    BasisREV, BasisRL,
 )
 
 # Policy tables are global (no period, change only on a policy change); the rest
@@ -143,11 +144,14 @@ def import_basis_from_workbook(cfg, period: str, engine, chunk_size: int = 1000,
     return counts
 
 
-def read_basis_from_db(period: str, engine) -> Dict[str, pd.DataFrame]:
+def read_basis_from_db(period: str, engine, optional: set | None = None) -> Dict[str, pd.DataFrame]:
     """Return workbook-shaped DataFrames for ``period`` (PC/COA/LOGIC/ALLOCATION/FTE/REV).
 
-    Raises if the period has no basis rows for a required sheet.
+    Raises if the period has no basis rows for a required sheet. ``optional``
+    names extra sheets to return empty instead of raising — the allocation
+    rebuild passes ALLOCATION, which is the sheet it exists to produce.
     """
+    optional_sheets = OPTIONAL_SHEETS | (optional or set())
     period_date = period_to_date(period)  # month-scoped tables store a DATE
     Session = sessionmaker(bind=engine, future=True)
     out: Dict[str, pd.DataFrame] = {}
@@ -161,7 +165,7 @@ def read_basis_from_db(period: str, engine) -> Dict[str, pd.DataFrame]:
                 rows = session.query(model).filter(model.period == period_date).all()
                 where = f"period {period!r}"
             if not rows:
-                if sheet in OPTIONAL_SHEETS:
+                if sheet in optional_sheets:
                     out[sheet] = pd.DataFrame(columns=list(colmap.values()))
                     continue
                 raise ValueError(
@@ -214,5 +218,132 @@ def persist_allocation(period: str, refreshed_alloc: pd.DataFrame, engine,
             })
         for i in range(0, len(records), chunk_size):
             session.bulk_insert_mappings(BasisAllocation, records[i:i + chunk_size])
+        session.commit()
+    return len(records)
+
+
+# ---------------------------------------------------------------------------
+# Fixed split factors (global)
+# ---------------------------------------------------------------------------
+# The hand-maintained methods — Lab Distribution, Corporate Services, Surabaya
+# Distribution, PE Product Distribution, Bank Administrative, Corporate Finance —
+# do not change from month to month, so they live once in ``basis_fixed`` instead
+# of being copied into every month's ALLOCATION. A month is built from this table
+# plus its own FTE/REV, which is what lets a new month start with no previous
+# month present.
+
+# basis_fixed -> the ALLOCATION sheet columns, so the frame drops straight into
+# the recompute alongside the derived rows.
+FIXED_COLMAP = {
+    "distribution": "Distribution",
+    "account_name": "Account Name",
+    "new_dept": "New Dept",
+    "percentage": "Percentage",
+}
+
+
+def read_fixed_from_db(engine) -> pd.DataFrame:
+    """Return the fixed split factors shaped like the ALLOCATION sheet.
+
+    Empty (with the right columns) when nothing is seeded yet, so a caller can
+    fall back to a period's stored ALLOCATION without special-casing.
+    """
+    Session = sessionmaker(bind=engine, future=True)
+    with Session() as session:
+        rows = session.query(BasisFixed).all()
+
+    data = [
+        {src: (float(v) if isinstance(v, Decimal) else v)
+         for orm, src in FIXED_COLMAP.items() for v in (getattr(r, orm),)}
+        for r in rows
+    ]
+    df = pd.DataFrame(data, columns=list(FIXED_COLMAP.values()))
+    df["Basis"] = "Fixed"
+    return df
+
+
+def import_fixed_from_allocation(period: str, engine, chunk_size: int = 1000) -> int:
+    """Seed ``basis_fixed`` from the Fixed rows of ``period``'s ALLOCATION.
+
+    A full replace, so re-seeding is idempotent. The source is the database
+    rather than the workbook: the stored basis is the curated one, and the
+    workbook has drifted from it.
+    """
+    period_date = period_to_date(period)
+    Session = sessionmaker(bind=engine, future=True)
+    now = now_jakarta()
+
+    with Session() as session:
+        rows = (session.query(BasisAllocation)
+                .filter(BasisAllocation.period == period_date,
+                        BasisAllocation.basis == "Fixed")
+                .all())
+        if not rows:
+            raise ValueError(
+                f"No Fixed rows in basis_allocation at period {period!r}. "
+                f"Seed that period first, or point --import-fixed at a period that has them."
+            )
+
+        records = [{
+            "distribution": r.distribution,
+            "account_name": r.account_name,
+            "new_dept": r.new_dept,
+            "percentage": r.percentage,
+            "created_at": now,
+            "updated_at": now,
+        } for r in rows]
+
+        session.execute(delete(BasisFixed))
+        for i in range(0, len(records), chunk_size):
+            session.bulk_insert_mappings(BasisFixed, records[i:i + chunk_size])
+        session.commit()
+
+    return len(records)
+
+
+def latest_allocation_period(engine, before: str | None = None):
+    """Newest period that has ALLOCATION rows (strictly before ``before``).
+
+    Used to carry the receiving-department roster into a month that has none of
+    its own: departments sitting at a 0% share exist only in that roster and
+    cannot be recovered from FTE/REV. Returns None when there is nothing to
+    carry — the roster then falls out of the month's own FTE/REV data.
+    """
+    Session = sessionmaker(bind=engine, future=True)
+    with Session() as session:
+        q = session.query(func.max(BasisAllocation.period))
+        if before is not None:
+            q = q.filter(BasisAllocation.period < period_to_date(before))
+        return q.scalar()
+
+
+def persist_rev(period: str, refreshed_rev: pd.DataFrame, engine,
+                chunk_size: int = 1000) -> int:
+    """Replace ``basis_rev`` for ``period`` with a refreshed REV frame.
+
+    A full replace of that period's rows, like :func:`persist_allocation`, so
+    repeated recomputes neither duplicate nor leave a stale division behind.
+    Returns the row count written.
+    """
+    df = refreshed_rev.copy()
+    period_date = period_to_date(period)
+    Session = sessionmaker(bind=engine, future=True)
+    now = now_jakarta()
+    with Session() as session:
+        session.execute(delete(BasisREV).where(BasisREV.period == period_date))
+        records = [{
+            "div": _clean(row.get("Div")),
+            "pc": _clean(row.get("PC")),
+            "location": _clean(row.get("Location")),
+            "amount": _clean(row.get("Amount")),
+            "pct_certification_services": _clean(row.get("Percentage Certification Services")),
+            "pct_ho": _clean(row.get("Percentage HO")),
+            "pct_all": _clean(row.get("Percentage All")),
+            "period": period_date,
+            "created_at": now,
+            "updated_at": now,
+        } for _, row in df.iterrows()]
+        for i in range(0, len(records), chunk_size):
+            session.bulk_insert_mappings(BasisREV, records[i:i + chunk_size])
         session.commit()
     return len(records)

@@ -1,4 +1,4 @@
-.PHONY: venv install run test clean migrate-source migrate-finance migrate rollback-source rollback-finance revision-source revision-finance cost-update cost-check cost-seed cost-close cost-reopen migrate-cost sales-post sales-status sales-check sales-import
+.PHONY: venv install run test clean migrate-source migrate-finance migrate rollback-source rollback-finance revision-source revision-finance cost-update cost-rev cost-check cost-seed cost-fixed cost-close cost-reopen migrate-cost sales-post sales-status sales-check sales-import sales-dist sales-dist-check sales-dist-seed
 
 venv:
 	python3 -m venv venv
@@ -52,6 +52,26 @@ sales-check:
 sales-import:
 	venv/bin/python -m load.sales_detail_loader --file $(or $(FILE),sales_detail.xlsx)
 
+# --- Sales distribution ---
+
+# Resolve one month of accounting.sales_invoice to its reporting lines and
+# profit centres, and replace that month in distribution.sales_distribution.
+# Usage: make sales-dist P=SEP-2026
+sales-dist:
+	@test -n "$(P)" || { echo "Usage: make sales-dist P=SEP-2026"; exit 1; }
+	venv/bin/python -m load.sales_distribution --period $(P)
+
+# Read-only: resolve the same month and report, writing nothing.
+sales-dist-check:
+	@test -n "$(P)" || { echo "Usage: make sales-dist-check P=SEP-2026"; exit 1; }
+	venv/bin/python -m load.sales_distribution --period $(P) --dry-run
+
+# Refill the sales masters (COA income type, RL triple, location, services) from
+# the reference workbook. Run after editing it; the run itself reads the DB only.
+# Usage: make sales-dist-seed FILE=transforms/sales_invoice_distribution.xlsx
+sales-dist-seed:
+	venv/bin/python -m load.sales_distribution --seed-basis $(or $(FILE),transforms/sales_invoice_distribution.xlsx)
+
 # --- Cost distribution ---
 
 # Full refresh for one month: picks up edits to basis_fte/basis_rev AND new
@@ -59,6 +79,7 @@ sales-import:
 # Usage: make cost-update P=JUL-2026
 cost-update:
 	@test -n "$(P)" || { echo "Usage: make cost-update P=JUL-2026"; exit 1; }
+	venv/bin/python -m cost_distribution.pipeline --rebuild-rev --period $(P)
 	venv/bin/python -m cost_distribution.pipeline --rebuild-allocation --period $(P)
 	venv/bin/python -m cost_distribution.pipeline --import-gl-from-accounting --period $(P)
 	venv/bin/python -m cost_distribution.pipeline --verify-basis --period $(P)
@@ -66,13 +87,33 @@ cost-update:
 
 # Read-only: validate the same run without writing anything.
 # Usage: make cost-check P=JUL-2026
+# Recompute basis_rev's three percentage columns from its Amount column. Runs
+# as the first step of cost-update; here on its own for when only the revenue
+# figures changed.
+# Usage: make cost-rev P=SEP-2026
+cost-rev:
+	@test -n "$(P)" || { echo "Usage: make cost-rev P=SEP-2026"; exit 1; }
+	venv/bin/python -m cost_distribution.pipeline --rebuild-rev --period $(P)
+
 cost-check:
 	@test -n "$(P)" || { echo "Usage: make cost-check P=JUL-2026"; exit 1; }
 	venv/bin/python -m cost_distribution.pipeline --verify-basis --period $(P)
 	venv/bin/python -m cost_distribution.pipeline --period $(P) --gl-from-db --basis-from-db --dry-run
 
+# Seed the global fixed split factors (Lab Distribution, Corporate Services,
+# Surabaya Distribution, PE Product Distribution, Bank Administrative, Corporate
+# Finance) from a month that already has them. They then carry into every month's
+# rebuild until edited, so a new month needs no previous month to copy.
+# Usage: make cost-fixed P=JUL-2026
+cost-fixed:
+	@test -n "$(P)" || { echo "Usage: make cost-fixed P=JUL-2026"; exit 1; }
+	venv/bin/python -m cost_distribution.pipeline --import-fixed --period $(P)
+
 # Seed a brand-new month from the workbook. Run ONCE, before editing the basis —
-# it replaces that period's basis_allocation/basis_fte/basis_rev.
+# it replaces that period's basis_allocation/basis_fte/basis_rev. Do NOT run it
+# for a month whose FTE/REV you maintain yourself: those rows are replaced by the
+# workbook's. Such a month needs only `make cost-update` (the rebuild builds its
+# ALLOCATION from basis_fixed).
 # Usage: make cost-seed P=AUG-2026
 cost-seed:
 	@test -n "$(P)" || { echo "Usage: make cost-seed P=AUG-2026"; exit 1; }

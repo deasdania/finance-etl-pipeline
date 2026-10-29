@@ -29,8 +29,8 @@ from cost_distribution.config import (
     Config, OUTPUT_COLUMNS, OUTPUT_HEADERS, load_config,
 )
 from cost_distribution.periods import (
-    date_to_period, date_to_period_series, month_name_id, normalize_period,
-    period_to_date, previous_period,
+    date_to_period, date_to_period_series, normalize_period,
+    period_to_date,
 )
 
 logger = logging.getLogger("cost_distribution")
@@ -217,6 +217,22 @@ def build_lookups(cfg: Config, sheets: Dict[str, pd.DataFrame]) -> Lookups:
     alloc["Percentage"] = pd.to_numeric(alloc["Percentage"], errors="raise")
     alloc["_acct_key"] = _norm(alloc["Account Name"])
     is_lab = alloc["Distribution"] == cfg.lab_distribution_method
+
+    # "All Account" says the split holds for every account. Only Lab Distribution
+    # keys on the account name, so for every other method the label is a statement
+    # of intent the join never reads — but on a Lab row it would be looked up as an
+    # account literally called that, match nothing, and send the line to rejects.
+    all_accounts = _norm(pd.Series([cfg.all_accounts_label])).iloc[0]
+    lab_wildcards = alloc.loc[is_lab & (alloc["_acct_key"] == all_accounts), "New Dept"]
+    if len(lab_wildcards):
+        raise ValueError(
+            f"{cfg.lab_distribution_method} splits by account, so {cfg.all_accounts_label!r} "
+            f"is not a valid Account Name for it ({len(lab_wildcards)} row(s): "
+            f"{', '.join(map(str, lab_wildcards.head(5)))}). Name the accounts, or use a "
+            f"method that applies to all of them."
+        )
+    alloc.loc[~is_lab & (alloc["_acct_key"] == all_accounts), "_acct_key"] = pd.NA
+
     alloc_lab = alloc[is_lab].copy()
     alloc_other = alloc[~is_lab].copy()
 
@@ -397,9 +413,11 @@ def enrich(children: pd.DataFrame, lk: Lookups) -> pd.DataFrame:
     ).str.strip()
     if "Note" not in df.columns:
         df["Note"] = pd.NA
-    # Audit label: method / receiving dept (blank for direct charges).
-    label = df[_METHOD].astype("string").fillna("") + " / " + df["New Dept"].fillna("")
-    df["Distribution And Allocation"] = label.where(df[_METHOD].notna(), other=pd.NA)
+    # The ALLOCATION method that produced the row, exactly as basis_allocation
+    # spells it — nothing appended. The receiving department is already its own
+    # column (`New Dept`), so naming it here only restated it. Blank for direct
+    # charges, which have no method.
+    df["Distribution And Allocation"] = df[_METHOD].astype("string")
 
     # Period derived per-row from the GL date (MMM-YYYY), same rule as the GL
     # filter — so the distribution snapshot is self-describing by month.
@@ -476,8 +494,13 @@ def sweep_overhead(cfg: Config, out: pd.DataFrame, lk: Lookups) -> pd.DataFrame:
             logger.info("overhead sweep %s: no %s cost to sweep", period, cfg.overhead_sweep_pc)
             continue
 
-        prev = previous_period(period)
-        label = f"FTE : PC {month_name_id(prev)}"
+        # The block has no basis_allocation row of its own to be named after: its
+        # weights are `overhead_basis_method`'s roster with every swept PC removed
+        # and the rest renormalised, which is a different split from the one that
+        # method stores. `overhead_label` says what the block actually is. The
+        # month is already `period` and `Date`, and the department its own column,
+        # so the label carries neither.
+        label = cfg.overhead_label
         stamp = period_to_date(period)
         description = f"{cfg.overhead_account_name} {stamp:%m%y}"
 
@@ -618,9 +641,23 @@ def validate(cfg: Config, resolved: pd.DataFrame, out: pd.DataFrame,
     neg_alloc = float(out.loc[out["Allocation"] < 0, "Allocation"].sum())
     logger.info("sign check: negative source=%.2f allocated(neg rows)=%.2f", neg_src, neg_alloc)
 
-    # Overhead pool = the cost swept out of the administrative depts (the
-    # reversal rows are the negative half of a zero-sum block).
-    pool = float(-overhead.loc[overhead["Allocation"] < 0, "Allocation"].sum()) if len(overhead) else 0.0
+    # Overhead pool = what the sweep charges out, read off the receiving side.
+    #
+    # Not "the negative rows", which is only the same figure while every swept
+    # department carries net cost. A department can net *negative* — an internal
+    # service charge credited to it (5100) reduces its expense, and a reclass can
+    # take the whole balance below zero — and its reversal row is then positive,
+    # so a sign test drops it from the pool and overstates the figure by its whole
+    # balance. AUG-2026 reported 2,780,924,579.39 against an actual 1,849,806,895.82,
+    # the difference being Comp., Transf. & Improvement at -931,117,683.57.
+    #
+    # The receiving rows are the roster of `overhead_weights`, which excludes the
+    # swept depts by construction, so splitting on that is exact whatever the signs.
+    if len(overhead):
+        charged_out = ~_norm(overhead["New Dept"]).isin(lk.sweep_depts)
+        pool = float(overhead.loc[charged_out, "Allocation"].sum())
+    else:
+        pool = 0.0
 
     recon = Recon(
         source_total=source_total,
@@ -687,15 +724,165 @@ def load(cfg: Config, out: pd.DataFrame, rejects: pd.DataFrame, recon: Recon) ->
     logger.info("wrote %s (%d rows)", cfg.output_path, len(dist))
 
 
+def _write_reference_workbook(cfg: Config, out: pd.DataFrame, rejects: pd.DataFrame,
+                              recon: Recon, tolerate: bool, period: str = None) -> bool:
+    """Write the output workbook. Returns False if it failed and that was tolerated.
+
+    ``tolerate`` is the snapshot-was-written flag: with the result already in the
+    database, a file that cannot be written is a missing reference copy, not a
+    failed run, and the run must not report failure for it. AUG-2026 hit exactly
+    that — openpyxl died with ``[Errno 60] Operation timed out`` mid-save and took
+    the whole run down with it, snapshot included, though every figure had already
+    validated.
+
+    Without a snapshot there is nothing else to show for the run, so the error is
+    raised as before.
+    """
+    try:
+        load(cfg, out, rejects, recon)
+        return True
+    except Exception as exc:
+        if not tolerate:
+            raise
+        logger.error("could not write the reference workbook %s: %s — the database "
+                     "snapshot is written and authoritative. Re-create the file with "
+                     "--period %s --gl-from-db --basis-from-db (no --to-db needed).",
+                     cfg.output_path, exc, period or "<period>")
+        return False
+
+
+def drop_empty_allocations(out: pd.DataFrame) -> pd.DataFrame:
+    """Leave out the rows that allocate nothing.
+
+    A receiving department sitting at 0% is real in the *basis* — that is the
+    roster, and removing it there is what makes a department undiscoverable when
+    its headcount returns. In the *output* it is noise: a row carrying no money,
+    repeated once per GL line, which is most of the table in some months.
+
+    Two guards:
+
+    - a row is dropped only when its percentage *and* its allocation are zero,
+      so a percentage rounded to zero that still carries money survives;
+    - a GL line never disappears. Where every one of a line's rows is empty the
+      lot is kept, so the snapshot still accounts for that line and it stays
+      traceable back to the ledger.
+
+    Applied after :func:`validate`, so the reconciliation gates always see the
+    complete row set and can never be satisfied by rows this removed.
+    """
+    if out.empty:
+        return out
+
+    pct = pd.to_numeric(out["Percentage"], errors="coerce").fillna(0.0)
+    alloc = pd.to_numeric(out["Allocation"], errors="coerce").fillna(0.0)
+    empty = (pct == 0) & (alloc == 0)
+    if not empty.any():
+        return out
+
+    survives = ~empty
+    # Overhead rows carry no gl_line_id; they stand alone, so an empty one goes.
+    has_id = out[_GL_ID].notna()
+    paying_lines = set(out.loc[survives & has_id, _GL_ID])
+    line_pays = out[_GL_ID].isin(paying_lines)
+    keep = survives | (has_id & ~line_pays)
+
+    dropped = int((~keep).sum())
+    if dropped:
+        logger.info("left out %d of %d row(s) that allocate nothing", dropped, len(out))
+    return out[keep].reset_index(drop=True)
+
+
+def apply_sales_attribution(out: pd.DataFrame, sales: pd.DataFrame,
+                            rl: pd.DataFrame = None,
+                            prefix: str = "4") -> pd.DataFrame:
+    """Take revenue rows' receiving department and reporting line from sales.
+
+    The cost engine resolves a revenue line the way it resolves a cost line:
+    from the department the ledger states. That is wrong twice over for a sale.
+
+    - **The department.** An invoice raised by a representative office states the
+      office, which is a place, not a profit centre; the sale belongs to whoever
+      performed the service. ``sales_distribution`` already works that out — see
+      ``cost_distribution.sales_rules`` — and this carries the answer across.
+    - **The reporting line.** COA keys it on the account alone, so every 4111-xx
+      line reads "intercompany Germany" no matter where the customer is. A sale
+      to TÜV NORD Malaysia is intercompany *outside* Germany, which only the
+      counterparty can tell you.
+
+    The originating ``Dept``/``Dept Code`` are left as the ledger stated them, so
+    the invoice's own wording survives for audit; only the receiving side moves.
+    Amounts are never touched, so the reconciliation that ran before this still
+    holds after it.
+
+    Matched on (Ref No., account, amount) with a counter for the few invoices
+    carrying two identical lines — a complete 1:1 match over SEP-2026's 2,266
+    revenue rows. A row with no counterpart keeps what it had.
+    """
+    if out.empty or sales is None or sales.empty:
+        return out
+
+    is_rev = _strip(out["Code"]).str.startswith(prefix, na=False)
+    if not is_rev.any():
+        return out
+
+    def key(frame, ref, code, amount):
+        k = pd.DataFrame({
+            "_ref": _strip(frame[ref]),
+            "_code": _strip(frame[code]),
+            "_amt": pd.to_numeric(frame[amount], errors="coerce").round(2),
+        })
+        k["_n"] = k.groupby(["_ref", "_code", "_amt"]).cumcount()
+        return k
+
+    left = key(out[is_rev], "Ref No.", "Code", "Allocation")
+    right = key(sales, "ref_no", "account_code", "subtotal")
+    right = pd.concat([right, sales[["dept", "dept_div", "pc", "dept_code",
+                                     "reporting_line"]].reset_index(drop=True)], axis=1)
+
+    merged = left.reset_index().merge(right, on=["_ref", "_code", "_amt", "_n"], how="left")
+    merged = merged.set_index("index")
+
+    matched = merged["dept"].notna()
+    idx = merged.index[matched]
+    out = out.copy()
+    out.loc[idx, "New Dept"] = merged.loc[matched, "dept"].values
+    out.loc[idx, "Div"] = merged.loc[matched, "dept_div"].values
+    out.loc[idx, "PC"] = merged.loc[matched, "pc"].values
+    if "New Dept Code" in out.columns:
+        out.loc[idx, "New Dept Code"] = merged.loc[matched, "dept_code"].values
+
+    # The reporting line, and the code and label that must agree with it.
+    line = merged.loc[matched, "reporting_line"]
+    out.loc[idx, "Reporting Account Name"] = line.values
+    if rl is not None and len(rl):
+        code_of = dict(zip(_strip(rl["reporting_line_name"]), _strip(rl["Reporting Line"])))
+        codes = _strip(line).map(code_of)
+        out.loc[idx, "Reporting Code"] = codes.values
+        out.loc[idx, "Reporting Account"] = (codes.fillna("") + " " + _strip(line)).str.strip().values
+
+    logger.info("sales attribution applied to %d revenue row(s); %d unmatched",
+                int(matched.sum()), int((~matched).sum()))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Orchestrator
 # ---------------------------------------------------------------------------
 def run(cfg: Config, dry_run: bool = False, recompute_basis: bool = False,
         to_db: bool = False, period: str = None, basis_from_db: bool = False,
-        gl_from_db: bool = False, overhead: bool = None):
+        gl_from_db: bool = False, overhead: bool = None,
+        sales_attribution: bool = True):
     if overhead is not None and overhead != cfg.overhead_enabled:
         cfg = replace(cfg, overhead_enabled=overhead)
-    sheets = extract(cfg)
+
+    # The database is the record; the workbook is a reference feed. Once the GL
+    # fact and the basis both come from MySQL there is nothing left for it to
+    # supply, so it is not opened at all — a monthly run no longer depends on a
+    # file being present, current, or readable.
+    fully_db_driven = gl_from_db and basis_from_db
+    if fully_db_driven:
+        logger.info("fully DB-driven run: the workbook is not read")
+    sheets = {} if fully_db_driven else extract(cfg)
 
     # Optionally take the GL fact from MySQL for this period instead of the
     # workbook (a fully DB-driven monthly run).
@@ -705,7 +892,7 @@ def run(cfg: Config, dry_run: bool = False, recompute_basis: bool = False,
         from load.cost_distribution_gl import read_gl_from_db
         from load.cost_distribution_db import get_cost_engine
         sheets["GL"] = read_gl_from_db(period, get_cost_engine())
-        logger.info("loaded GL from cost_distribution_db for period %s (%d lines)",
+        logger.info("loaded GL from distribution for period %s (%d lines)",
                     period, len(sheets["GL"]))
 
     # Tie the run to a month: apply this period's basis only to this period's GL.
@@ -722,7 +909,7 @@ def run(cfg: Config, dry_run: bool = False, recompute_basis: bool = False,
         from load.cost_distribution_db import get_cost_engine
         db_sheets = read_basis_from_db(period, get_cost_engine())
         sheets.update(db_sheets)  # PC/COA/LOGIC/ALLOCATION/FTE/REV from DB
-        logger.info("loaded basis from cost_distribution_db for period %s", period)
+        logger.info("loaded basis from distribution for period %s", period)
 
     refreshed = None
     if recompute_basis:
@@ -734,12 +921,36 @@ def run(cfg: Config, dry_run: bool = False, recompute_basis: bool = False,
     resolved = resolve_rule(cfg, sheets["GL"], lk)
     children, rejects = distribute(cfg, resolved, lk)
     base = enrich(children, lk)
+
+    # Revenue belongs to whoever earned it, and its reporting line depends on the
+    # customer — neither of which the cost side can see. Take both from the sales
+    # distribution for this period when it is available. Amounts are untouched,
+    # so this sits before validation rather than hiding from it.
+    if period and sales_attribution:
+        from load.cost_distribution_db import get_cost_engine
+        from load.sales_distribution import read_period as read_sales_period
+        sales_engine = get_cost_engine()
+        if sales_engine is None:
+            logger.info("no database to read sales_distribution from — revenue "
+                        "keeps the attribution the ledger gave it")
+        else:
+            sales = read_sales_period(period, sales_engine)
+            if len(sales):
+                base = apply_sales_attribution(base, sales, sheets.get("RL"))
+            else:
+                logger.info("no sales_distribution rows for %s — revenue keeps the "
+                            "attribution the ledger gave it", period)
+
     # Step E — sweep administrative overhead onto the revenue-generating depts.
     # Validated against the *base* output so the per-line conservation and
     # direct-row gates still see one row set per GL line.
     overhead = sweep_overhead(cfg, base, lk)
     recon = validate(cfg, resolved, base, rejects, lk, overhead)
     out = pd.concat([base, overhead], ignore_index=True) if len(overhead) else base
+    # Validation has seen the full set; what gets stored and exported leaves out
+    # the rows that allocate nothing.
+    out = drop_empty_allocations(out)
+    recon = replace(recon, n_output_rows=len(out))
     if dry_run:
         logger.info("dry-run: validation passed, nothing written")
         return out, rejects, recon
@@ -754,9 +965,7 @@ def run(cfg: Config, dry_run: bool = False, recompute_basis: bool = False,
         from load.cost_distribution_db import get_cost_engine
         from load.cost_distribution_period import assert_period_open
         engine = get_cost_engine()
-        assert_period_open(engine, period, "write cost_distribution_db")
-
-    load(cfg, out, rejects, recon)
+        assert_period_open(engine, period, "write distribution")
 
     # Persist the recomputed ALLOCATION back so the stored basis stays in sync
     # (full replace of this period's rows — no duplicate build-up).
@@ -770,8 +979,13 @@ def run(cfg: Config, dry_run: bool = False, recompute_basis: bool = False,
         from load.cost_distribution_db import load_to_db
         run_id = load_to_db(out, recon, cfg, recompute_basis=recompute_basis,
                             period=period, engine=engine)
-        logger.info("loaded snapshot to cost_distribution_db (run_id=%s, period=%s)",
+        logger.info("loaded snapshot to distribution (run_id=%s, period=%s)",
                     run_id, period)
+
+    # The workbook is written last, from the same frame the snapshot holds: it is
+    # a reference copy, not the record, so it must not stand between a validated
+    # result and the database.
+    _write_reference_workbook(cfg, out, rejects, recon, tolerate=to_db, period=period)
     return out, rejects, recon
 
 
@@ -782,7 +996,7 @@ def main() -> None:
     parser.add_argument("--recompute-basis", action="store_true",
                         help="recompute FTE-*/Revenue-* factors from the FTE/REV sheets")
     parser.add_argument("--to-db", action="store_true",
-                        help="also load the snapshot into cost_distribution_db (MySQL)")
+                        help="also load the snapshot into the distribution DB (MySQL)")
     parser.add_argument("--period", help="monthly basis period, MMM-YYYY e.g. APR-2026")
     parser.add_argument("--basis-from-db", action="store_true",
                         help="read PC/COA/LOGIC/ALLOCATION/FTE/REV from the DB basis "
@@ -795,9 +1009,15 @@ def main() -> None:
     parser.add_argument("--verify-basis", action="store_true",
                         help="report whether basis_allocation still agrees with "
                              "basis_fte/basis_rev for --period (read-only), then exit")
+    parser.add_argument("--rebuild-rev", action="store_true",
+                        help="recompute basis_rev's three percentage columns for --period "
+                             "from its Amount column, then exit")
     parser.add_argument("--rebuild-allocation", action="store_true",
-                        help="refill basis_allocation for --period from basis_fte/basis_rev "
-                             "(fixed methods pass through unchanged), then exit")
+                        help="refill basis_allocation for --period from basis_fixed plus "
+                             "basis_fte/basis_rev, then exit")
+    parser.add_argument("--import-fixed", action="store_true",
+                        help="seed the global basis_fixed table from the Fixed rows of "
+                             "--period's basis_allocation, then exit")
     parser.add_argument("--import-gl", action="store_true",
                         help="seed the gl_entry table for --period from the workbook, then exit")
     parser.add_argument("--import-gl-from-accounting", action="store_true",
@@ -870,10 +1090,30 @@ def main() -> None:
     if args.verify_basis:
         if not period:
             parser.error("--verify-basis requires --period MMM-YYYY (e.g. JUL-2026)")
-        from cost_distribution.basis import recompute_allocation, drift_by_method
+        from cost_distribution.basis import (
+            coa_reporting_conflicts, recompute_allocation, drift_by_method)
         from load.cost_distribution_basis import read_basis_from_db
         from load.cost_distribution_db import get_cost_engine
         db = read_basis_from_db(period, get_cost_engine())
+
+        # The COA master states each account's reporting line three times over
+        # (code, name, label). Renumbering an account into a different line
+        # updates some and leaves the rest — 5100 Internal services charges moved
+        # from revenue to cost of sales carrying the revenue line's code and
+        # label — and the label is what the output reports under. Checked before
+        # the ALLOCATION drift because it is a policy error, not a stale figure.
+        conflicts = coa_reporting_conflicts(db["COA"], db["RL"])
+        for _, r in conflicts.iterrows():
+            logger.error("COA %s (%s): %s — states %r, expected %r",
+                         r["Code"], r["Account Name"], r["conflict"],
+                         r["stated"], r["expected"])
+        if len(conflicts):
+            raise SystemExit(
+                f"{len(conflicts)} COA account(s) disagree with the reporting-line "
+                f"master. Fix basis_coa before distributing {period}."
+            )
+        logger.info("COA reporting lines consistent across %d account(s)", len(db["COA"]))
+
         refreshed = recompute_allocation(cfg, db["ALLOCATION"], db["FTE"], db["REV"])
         report = drift_by_method(cfg, refreshed, db["ALLOCATION"])
         logger.info("basis check for %s (%d FTE rows, %d REV rows)",
@@ -891,23 +1131,95 @@ def main() -> None:
         logger.info("all %d method(s) agree with their basis", len(report))
         return
 
+    if args.import_fixed:
+        if not period:
+            parser.error("--import-fixed requires --period MMM-YYYY (e.g. JUL-2026)")
+        from load.cost_distribution_basis import import_fixed_from_allocation
+        from load.cost_distribution_db import get_cost_engine
+        n = import_fixed_from_allocation(period, get_cost_engine())
+        logger.info("seeded basis_fixed from %s: %d row(s). These carry into every "
+                    "month's rebuild until edited.", period, n)
+        return
+
+    if args.rebuild_rev:
+        if not period:
+            parser.error("--rebuild-rev requires --period MMM-YYYY (e.g. SEP-2026)")
+        from cost_distribution.basis import recompute_revenue_percentages
+        from load.cost_distribution_basis import persist_rev, read_basis_from_db
+        from load.cost_distribution_db import get_cost_engine
+        from load.cost_distribution_period import assert_period_open
+        engine = get_cost_engine()
+        assert_period_open(engine, period, "rebuild basis_rev")
+
+        rev = read_basis_from_db(period, engine)["REV"]
+        refreshed = recompute_revenue_percentages(cfg, rev)
+        n = persist_rev(period, refreshed, engine)
+        logger.info("rebuilt basis_rev for %s: %d row(s) written", period, n)
+        return
+
     if args.rebuild_allocation:
         if not period:
             parser.error("--rebuild-allocation requires --period MMM-YYYY (e.g. JUL-2026)")
-        from cost_distribution.basis import recompute_allocation, verify_against
-        from load.cost_distribution_basis import read_basis_from_db, persist_allocation
+        from cost_distribution.basis import basis_column, recompute_allocation, verify_against
+        from cost_distribution.periods import date_to_period
+        from load.cost_distribution_basis import (
+            latest_allocation_period, persist_allocation, read_basis_from_db,
+            read_fixed_from_db,
+        )
         from load.cost_distribution_db import get_cost_engine
         from load.cost_distribution_period import assert_period_open
         engine = get_cost_engine()
         assert_period_open(engine, period, "rebuild basis_allocation")
-        db = read_basis_from_db(period, engine)
-        # The stored ALLOCATION supplies the receiving-dept roster (depts with a
-        # 0% share cannot be discovered from FTE/REV alone) and the fixed splits.
-        refreshed = recompute_allocation(cfg, db["ALLOCATION"], db["FTE"], db["REV"])
-        drift = verify_against(cfg, refreshed, db["ALLOCATION"])
+
+        # ALLOCATION is what this step produces, so a month that has none yet is
+        # not an error here.
+        db = read_basis_from_db(period, engine, optional={"ALLOCATION"})
+        stored = db["ALLOCATION"]
+
+        # Two things the recompute needs beyond FTE/REV: the fixed splits, and
+        # the receiving-dept roster (a dept sitting at 0% exists only there and
+        # cannot be discovered from FTE/REV). The fixed splits come from the
+        # global basis_fixed, so a new month needs no previous month; the roster
+        # comes from this period's own ALLOCATION, or the newest earlier one.
+        fixed = read_fixed_from_db(engine)
+        if fixed.empty:
+            if stored.empty:
+                raise SystemExit(
+                    f"Nothing to rebuild {period} from: basis_fixed is empty and "
+                    f"{period} has no basis_allocation. Seed the fixed splits once with "
+                    f"--import-fixed --period <a month that has them>."
+                )
+            logger.warning("basis_fixed is empty — taking the fixed splits from %s's own "
+                           "basis_allocation. Seed it with --import-fixed.", period)
+            base = stored
+        else:
+            roster_src = stored
+            if roster_src.empty:
+                carried = latest_allocation_period(engine, before=period)
+                if carried is None:
+                    logger.info("no earlier basis_allocation to carry a roster from — the "
+                                "receiving departments come from %s's own FTE/REV", period)
+                    roster_src = stored
+                else:
+                    logger.info("carrying the receiving-dept roster from %s", carried)
+                    roster_src = read_basis_from_db(
+                        date_to_period(carried), engine)["ALLOCATION"]
+            # Only the derived methods are taken from the roster source; its own
+            # fixed rows are ignored in favour of basis_fixed.
+            derived = roster_src[basis_column(cfg, roster_src["Distribution"]) != "Fixed"] \
+                if len(roster_src) else roster_src
+            base = pd.concat([fixed, derived], ignore_index=True)
+
+        refreshed = recompute_allocation(cfg, base, db["FTE"], db["REV"])
         n = persist_allocation(period, refreshed, engine)
-        logger.info("rebuilt basis_allocation for %s: %d rows written "
-                    "(max drift vs previously stored %.9f)", period, n, drift)
+        if len(stored):
+            drift = verify_against(cfg, refreshed, stored)
+            logger.info("rebuilt basis_allocation for %s: %d rows written "
+                        "(max drift vs previously stored %.9f)", period, n, drift)
+        else:
+            logger.info("rebuilt basis_allocation for %s: %d rows written "
+                        "(first build for this period — nothing stored to compare against)",
+                        period, n)
         return
 
     if args.import_gl_from_accounting:

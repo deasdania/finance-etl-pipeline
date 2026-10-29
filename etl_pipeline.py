@@ -16,6 +16,7 @@ from load.activity_log import build_activity_row, upsert_activity_rows
 from load.etl_state import get_watermark, set_watermark
 from load.gl_reporting import enrich_gl_reporting_engine
 from load.sales_module_loader import process_records_by_module
+from transforms.coa_master import load_coa_master, unresolved_codes
 from transforms import (
     transform_cash_in_source_record,
     transform_cash_out_source_record,
@@ -273,6 +274,56 @@ def extract_source_since(source_engine, since, modules: list[str], until=None):
     return buckets, max_created_at
 
 
+def make_latest_callback_state_lookup(source_engine):
+    """Resolve each document's true latest callback state, straight from the source.
+
+    The loader only ever sees the callbacks a run extracted, so in a range run it
+    cannot tell "this document is a draft" from "this window ends before it was
+    approved". This answers the question against the whole callback table instead:
+    for the given document ids it returns {source_id: (created_at, action, status)}
+    of the newest callback, whether or not that callback is in the current batch.
+
+    `body` is a JSON column holding the payload as a JSON *string* (double
+    encoded), so it is unwrapped with JSON_UNQUOTE before the fields are read.
+    There is no index to read this from, so the table is scanned once and the
+    result cached for the run — the callback history cannot change under a run,
+    and every module then answers from memory.
+    """
+    sql = text(
+        f"""
+        SELECT
+            JSON_UNQUOTE(JSON_EXTRACT(doc, '$.data.id'))     AS source_id,
+            JSON_UNQUOTE(JSON_EXTRACT(doc, '$.method'))      AS action,
+            JSON_UNQUOTE(JSON_EXTRACT(doc, '$.data.status')) AS status,
+            created_at
+        FROM (
+            SELECT CAST(JSON_UNQUOTE(body) AS JSON) AS doc, created_at
+            FROM {SOURCE_CALLBACK_TABLE}
+            WHERE body IS NOT NULL AND deleted_at IS NULL
+        ) unwrapped
+        WHERE JSON_UNQUOTE(JSON_EXTRACT(doc, '$.data.id')) IS NOT NULL
+        ORDER BY created_at ASC
+        """
+    )
+    cache: dict = {}
+
+    def lookup(source_ids):
+        wanted = {str(sid) for sid in source_ids if sid}
+        if not wanted:
+            return {}
+
+        if not cache:
+            with source_engine.connect() as conn:
+                for source_id, action, status, created_at in conn.execute(sql):
+                    # Ordered by created_at, so the last row per document wins.
+                    cache[source_id] = (_to_naive_datetime(created_at), action, status)
+            log.info("Callback history indexed: %s documents", len(cache))
+
+        return {sid: cache[sid] for sid in wanted if sid in cache}
+
+    return lookup
+
+
 def _resolve_initial_since():
     """Lower bound for the very first run (no watermark yet)."""
     if INITIAL_SINCE:
@@ -340,7 +391,12 @@ def _parse_modules_from_env() -> list[str]:
     return valid_modules
 
 
-def run_module_etl(finance_session_factory, module_name: str, source_records: list[dict]):
+def run_module_etl(
+    finance_session_factory,
+    module_name: str,
+    source_records: list[dict],
+    latest_state_lookup=None,
+):
     """Run ETL flow for one finance module from pre-extracted source records."""
     transform_func = MODULE_TRANSFORMERS[module_name]
 
@@ -362,16 +418,18 @@ def run_module_etl(finance_session_factory, module_name: str, source_records: li
             source_records=source_records,
             transform_func=transform_func,
             chunk_size=CHUNK_SIZE,
+            latest_state_lookup=latest_state_lookup,
         )
         session.commit()
 
     log.info(
-        "%s: success=%s failed=%s rows=%s deleted=%s",
+        "%s: success=%s failed=%s rows=%s deleted=%s superseded=%s",
         module_name,
         result.get("success_records", 0),
         result.get("failed_records", 0),
         result.get("processed_rows", 0),
         result.get("deleted_documents", 0),
+        result.get("superseded_documents", 0),
     )
 
     if result.get("failed_detail"):
@@ -411,6 +469,10 @@ def run_pipeline(since=None, until=None, update_watermark=None):
     source_engine = get_source_engine()
     finance_engine = get_finance_engine()
     finance_session_factory = sessionmaker(bind=finance_engine, autoflush=False, autocommit=False, future=True)
+
+    # Accounts stated in a payload (the `others` lines) are canonicalized against
+    # the chart of accounts, so load it before any transform runs.
+    log.info("Chart of accounts loaded: %s accounts", load_coa_master(finance_engine))
 
     log.info("=" * 60)
     log.info("ETL Pipeline started (modules: %s)", ", ".join(modules))
@@ -464,16 +526,23 @@ def run_pipeline(since=None, until=None, update_watermark=None):
             log.info("Activity log: %s activities upserted", logged)
 
         # ---- Transform + Load per module ----
+        # Removals are checked against the whole callback table, not just this
+        # run's window, so a range run cannot delete a document that was approved
+        # after its `until` bound.
+        latest_state_lookup = make_latest_callback_state_lookup(source_engine)
+
         for module_name in modules:
             result = run_module_etl(
                 finance_session_factory=finance_session_factory,
                 module_name=module_name,
                 source_records=buckets.get(module_name, []),
+                latest_state_lookup=latest_state_lookup,
             )
             module_summaries.append((module_name, result))
             total_records += result.get("input_records", 0)
             total_failed += result.get("failed_records", 0)
             total_rows += result.get("processed_rows", 0)
+
 
         # Enrich the unified ledger with reporting data from the chart of
         # accounts (coa). Runs once after all modules are loaded so every gl row
@@ -497,6 +566,17 @@ def run_pipeline(since=None, until=None, update_watermark=None):
                 result.get("success_records", 0),
                 result.get("failed_records", 0),
                 result.get("processed_rows", 0),
+            )
+
+        # Accounts a payload stated that the chart of accounts has no entry for.
+        # The rows still load with the account as stated; they are reported so a
+        # missing coa entry is fixed rather than silently carried in the ledger.
+        missing_coa = unresolved_codes()
+        if missing_coa:
+            log.warning(
+                "coa master: %s account code(s) not in coa: %s",
+                len(missing_coa),
+                ", ".join(missing_coa),
             )
 
         log.info(

@@ -35,6 +35,13 @@ class Config:
     # The one method whose split factors vary by account name (conditional join).
     lab_distribution_method: str = "Lab Distribution"
 
+    # Every other method applies to whatever account the rule routed to it, so its
+    # ALLOCATION rows carry this label in the Account Name column instead of being
+    # left blank. It states the intent — the split holds for all accounts — where
+    # an empty cell only looked unfinished. Blank keeps meaning the same thing, so
+    # rows written before the label was adopted still work.
+    all_accounts_label: str = "All Account"
+
     # Optional basis recompute (§1.6/§1.7). FTE-driven factors are the headcount
     # (HC) share by Dept within a scope, taken from the FTE register; Revenue-
     # driven factors come from the REV sheet grouped by Div. Every method not
@@ -60,6 +67,16 @@ class Config:
         "Revenue - System Certification Services": "Percentage Certification Services",
         "Revenue": "Percentage All",
     })
+    # Which divisions each revenue percentage is a share *of*, so the REV sheet's
+    # three percentage columns can be computed from its Amount column instead of
+    # being typed in. Same shape as `fte_scopes`: (column to filter on, value to
+    # match), with `(None, None)` meaning every division. A division outside a
+    # scope gets 0 there — it takes no part in that split.
+    rev_scopes: Dict[str, tuple] = field(default_factory=lambda: {
+        "Percentage All": (None, None),
+        "Percentage HO": ("Location", "Head Office"),
+        "Percentage Certification Services": ("PC", "Auditing Indonesia"),
+    })
 
     # --- Overhead sweep (§2.4, new in V.05) -------------------------------
     # After the normal distribution, the administrative departments' accumulated
@@ -72,6 +89,12 @@ class Config:
     # Receiving depts + weights: this ALLOCATION method's roster, minus the
     # swept depts, renormalised over what remains.
     overhead_basis_method: str = "FTE - All"
+    # What the sweep's rows are labelled. Deliberately not `overhead_basis_method`:
+    # the weights start from that method's roster but drop every `overhead_sweep_pc`
+    # department before renormalising, so what actually spreads the pool is the
+    # headcount of the other profit centres — not "FTE - All", which would name a
+    # split the block does not use.
+    overhead_label: str = "FTE - PC"
     # The workbook states the receiving shares at 4 decimals; matching that is
     # what ties the sweep back to the workbook to the cent.
     overhead_pct_decimals: int = 4
@@ -117,6 +140,8 @@ class Config:
 
     # --- Controls ---------------------------------------------------------
     tolerance: float = 1e-6
+    # A REV column further off 1 than this is a data error, not rounding.
+    rev_share_tolerance: float = 1e-6
     # Grand-total tie-out is also allowed |source| * rel_tolerance, because
     # float64 summation noise scales with the magnitude of the total (a ~2.5e10
     # total accumulates ~1e-5 of noise, far below a cent but above 1e-6).

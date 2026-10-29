@@ -102,7 +102,12 @@ def load_departments(path: str, engine, dry_run: bool = False,
     # would drop those without a trace. Codes only in the table are reported,
     # and removed only when explicitly asked for.
     with engine.connect() as conn:
-        existing = set(conn.execute(text("SELECT dept_code FROM department")).scalars())
+        # Names too, not just codes: `updated_at` has to mean "when this
+        # department last changed", so an unchanged row must not be written at
+        # all. Re-merging every row each run is what previously stamped the whole
+        # table with the time of the load.
+        stored = dict(conn.execute(text("SELECT dept_code, dept_name FROM department")).all())
+    existing = set(stored)
     surplus = sorted(existing - codes)
     report["surplus"] = surplus
     if surplus and not prune:
@@ -111,6 +116,7 @@ def load_departments(path: str, engine, dry_run: bool = False,
                        len(surplus), ", ".join(surplus))
 
     now = now_jakarta()
+    added, renamed, unchanged = [], [], 0
     Session = sessionmaker(bind=engine, future=True)
     with Session() as session:
         if prune and surplus:
@@ -118,11 +124,27 @@ def load_departments(path: str, engine, dry_run: bool = False,
                 text("DELETE FROM department WHERE dept_code IN :codes")
                 .bindparams(bindparam("codes", expanding=True)), {"codes": surplus})
         for r in df.itertuples():
-            row = {"dept_code": r.dept_code, "dept_name": r.dept_name, "updated_at": now}
-            if r.dept_code not in existing:
-                row["created_at"] = now      # only a new department is "created" now
-            session.merge(Department(**row))
+            if r.dept_code not in stored:
+                # New: both stamps are now, and `created_at` is never written again.
+                session.merge(Department(dept_code=r.dept_code, dept_name=r.dept_name,
+                                         created_at=now, updated_at=now))
+                added.append(r.dept_code)
+            elif stored[r.dept_code] != r.dept_name:
+                # Renamed: touch the name and the change stamp, leave `created_at`.
+                session.execute(
+                    text("UPDATE department SET dept_name = :name, updated_at = :now "
+                         "WHERE dept_code = :code"),
+                    {"name": r.dept_name, "now": now, "code": r.dept_code})
+                renamed.append(f"{r.dept_code}: {stored[r.dept_code]!r} -> {r.dept_name!r}")
+            else:
+                unchanged += 1
         session.commit()
+
+    report.update(added=added, renamed=renamed, unchanged=unchanged)
+    logger.info("departments: %d added, %d renamed, %d unchanged",
+                len(added), len(renamed), unchanged)
+    for change in renamed:
+        logger.info("  renamed %s", change)
     return report
 
 

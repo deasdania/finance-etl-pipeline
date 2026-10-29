@@ -179,7 +179,7 @@ def transform_manual_journal(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             "dept_code": dept.get("code"),
             "department": dept.get("name"),
             "project": proj.get("name"),
-            "note": acc.get("name") or "Manual Journal",
+            "note": line.get("note"),
             "debit": debit,
             "credit": credit,
             "amount": compute_realization(account_code, debit, credit),

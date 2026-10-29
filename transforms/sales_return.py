@@ -208,6 +208,10 @@ def transform_sales_return(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
         rate = to_decimal(data.get("exchange_rate", base["exchange_rate"]))
 
+        # The service being returned. The reversal, its discount and its taxes
+        # all belong to the same line item, so all three carry it.
+        product = line.get("product") or {}
+
         line_base = {
             **base,
             "dept_code": dept.get("code"),
@@ -215,6 +219,8 @@ def transform_sales_return(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             "project": proj.get("name"),
             "currency": curr.get("code") or base["currency"],
             "exchange_rate": rate,
+            "service_code": to_str(product.get("code")),
+            "service_name": product.get("name"),
         }
 
         # Line amounts (revenue, tax) are in the transaction currency, but the A/R
@@ -239,7 +245,7 @@ def transform_sales_return(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
         if revenue_reversal != 0:
             rows.append({
                 **line_base,
-                "note": line.get("description") or "Sales Return",
+                "note": line.get("note"),
                 "debit": revenue_reversal,
                 "credit": Decimal("0"),
                 "amount": compute_realization(account_code, revenue_reversal, Decimal("0")),
@@ -256,7 +262,7 @@ def transform_sales_return(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             disc_code, disc_coa_name = resolve_discount_account("sales")
             rows.append({
                 **line_base,
-                "note": "Discount",
+                "note": line.get("note"),
                 "debit": Decimal("0"),
                 "credit": discount_amount,
                 "amount": compute_realization(disc_code, Decimal("0"), discount_amount),
@@ -277,7 +283,7 @@ def transform_sales_return(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
             rows.append({
                 **line_base,
-                "note": tax.get("name") or tax.get("code") or "Tax Reversal",
+                "note": line.get("note"),
                 "debit": tax_amount,
                 "credit": Decimal("0"),
                 "amount": compute_realization(tax_code, tax_amount, Decimal("0")),
@@ -301,7 +307,10 @@ def transform_sales_return(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
         rows.append({
             **base,
-            "note": "Accounts Receivable Reversal",
+            "note": None,
+            # A payment reverses the document, not one service.
+            "service_code": None,
+            "service_name": None,
             "debit": Decimal("0"),
             "credit": payment_amount,
             "amount": compute_realization(account_code, Decimal("0"), payment_amount),

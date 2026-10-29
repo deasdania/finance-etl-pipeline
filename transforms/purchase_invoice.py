@@ -168,6 +168,20 @@ def transform_purchase_invoice(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
     base = normalize_base_fields(data)
     rows: List[Dict[str, Any]] = []
 
+    # Accounts the invoice states an `others` charge on. A line tax landing on one
+    # of them is a *breakdown* of that charge, not a second one: on
+    # INVCGK01N26080072 the `others` Purchase VAT of 102,257 is 1.1% of every line
+    # but Duties & Levies, and line 1 restates its own 2,365 share of it. Posting
+    # both debits the tax twice and the invoice fails to balance by exactly that
+    # share. Across all 6,593 purchase-invoice callbacks the overlap appears 7
+    # times, each unbalanced today and each balancing exactly once the restated
+    # line tax is dropped; no invoice that balances today has one.
+    others_accounts = {
+        to_str((other.get("account") or {}).get("code"))
+        for other in data.get("others", []) or []
+        if to_decimal(other.get("amount")) != 0
+    }
+
     for line in data.get("line_items", []) or []:
         dept = line.get("department") or data.get("department") or {}
         proj = line.get("project") or data.get("project") or {}
@@ -206,7 +220,7 @@ def transform_purchase_invoice(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
         if purchase_amount != 0:
             rows.append({
                 **line_base,
-                "note": line.get("description") or "Purchase",
+                "note": line.get("note"),
                 "debit": purchase_amount,
                 "credit": Decimal("0"),
                 "amount": compute_realization(account_code, purchase_amount, Decimal("0")),
@@ -219,7 +233,7 @@ def transform_purchase_invoice(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             disc_code, disc_coa_name = resolve_discount_account("purchase")
             rows.append({
                 **line_base,
-                "note": "Discount",
+                "note": line.get("note"),
                 "debit": Decimal("0"),
                 "credit": discount_amount,
                 "amount": compute_realization(disc_code, Decimal("0"), discount_amount),
@@ -235,9 +249,13 @@ def transform_purchase_invoice(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
             tax_code, tax_coa_name = resolve_tax_account(tax, "purchase")
 
+            # Already carried in full by an `others` charge on the same account.
+            if tax_code in others_accounts:
+                continue
+
             rows.append({
                 **line_base,
-                "note": tax.get("name") or tax.get("code") or "Input Tax",
+                "note": line.get("note"),
                 "debit": tax_amount,
                 "credit": Decimal("0"),
                 "amount": compute_realization(tax_code, tax_amount, Decimal("0")),
@@ -262,7 +280,7 @@ def transform_purchase_invoice(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
         rows.append({
             **base,
-            "note": acc.get("name") or "Other Charge",
+            "note": None,
             "debit": other_amount,
             "credit": Decimal("0"),
             "amount": compute_realization(account_code, other_amount, Decimal("0")),
@@ -283,7 +301,7 @@ def transform_purchase_invoice(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
         rows.append({
             **base,
-            "note": "Accounts Payable",
+            "note": None,
             "debit": Decimal("0"),
             "credit": payable_amount,
             "amount": compute_realization(account_code, Decimal("0"), payable_amount),

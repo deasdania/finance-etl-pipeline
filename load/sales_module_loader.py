@@ -35,6 +35,7 @@ def process_records_by_module(
     source_records: List[Dict[str, Any]],
     transform_func,
     chunk_size: int = 500,
+    latest_state_lookup=None,
 ) -> Dict[str, Any]:
     config = MODULE_LOADER_CONFIG[module_name]
 
@@ -42,6 +43,7 @@ def process_records_by_module(
         session=session,
         source_records=source_records,
         transform_func=transform_func,
+        latest_state_lookup=latest_state_lookup,
         model=config["model"],
         allowed_columns=config["allowed_columns"],
         required_fields=config["required_fields"],

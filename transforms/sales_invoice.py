@@ -221,7 +221,14 @@ def transform_sales_invoice(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
         rows.append({
             **base,
-            "note": "Accounts Receivable",
+            # Zahir states no note on a payment line, and the A/R account is
+            # already named by `coa_name`; a label invented here would read as
+            # source data that does not exist.
+            "note": None,
+            # A payment settles the document, not one service, so there is no
+            # product on it to name.
+            "service_code": None,
+            "service_name": None,
             "debit": debit,
             "credit": credit,
             "amount": compute_realization(account_code, debit, credit),
@@ -241,25 +248,40 @@ def transform_sales_invoice(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
         curr = line.get("currency") or data.get("currency") or {}
         acc = line.get("account") or {}
 
+        # The service sold on this line. The revenue row, its discount and its
+        # taxes all belong to the same line item, so all three carry it.
+        product = line.get("product") or {}
+
+        line_xr = to_decimal(line.get("exchange_rate", base["exchange_rate"]))
         line_base = {
             **base,
             "dept_code": dept.get("code"),
             "department": dept.get("name"),
             "project": proj.get("name"),
             "currency": curr.get("code") or base["currency"],
-            "exchange_rate": to_decimal(line.get("exchange_rate", base["exchange_rate"])),
+            "exchange_rate": line_xr,
+            "service_code": to_str(product.get("code")),
+            "service_name": product.get("name"),
         }
 
+        # Line amounts are stated in the transaction currency, while the A/R side
+        # above uses the base-currency `amount`. Convert the credit side so both
+        # halves are in IDR and the entry balances — the same conversion
+        # purchase_invoice and sales_return already do. For an IDR invoice the
+        # rate is 1 and nothing changes; for a USD one it is the whole entry.
+        # Without it, 2026-16801 credited USD 2,110.11 against A/R Rp 37,551,517
+        # and was rejected as unbalanced.
+        #
         # Revenue is credited GROSS (at the pre-discount subtotal); the line
         # discount is posted separately to Pre TA 23 as a debit. Grossing up and
         # debiting the same discount offsets exactly, so a zero discount leaves
         # the entry identical to a plain net posting.
-        before_amount = to_decimal(line.get("subtotal_before_discount"))
+        before_amount = to_decimal(line.get("subtotal_before_discount")) * line_xr
         after_amount = to_decimal(
             line.get("subtotal_after_discount")
             if line.get("subtotal_after_discount") is not None
             else line.get("subtotal_before_discount")
-        )
+        ) * line_xr
         revenue_amount = before_amount
         discount_amount = before_amount - after_amount
 
@@ -270,7 +292,7 @@ def transform_sales_invoice(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
             rows.append({
                 **line_base,
-                "note": line.get("description") or "Revenue",
+                "note": line.get("note"),
                 "debit": debit,
                 "credit": credit,
                 "amount": compute_realization(account_code, debit, credit),
@@ -283,7 +305,7 @@ def transform_sales_invoice(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
             disc_code, disc_coa_name = resolve_discount_account("sales")
             rows.append({
                 **line_base,
-                "note": "Discount",
+                "note": line.get("note"),
                 "debit": discount_amount,
                 "credit": Decimal("0"),
                 "amount": compute_realization(disc_code, discount_amount, Decimal("0")),
@@ -294,7 +316,7 @@ def transform_sales_invoice(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
         # Tax
         for tax in line.get("taxes", []) or []:
-            tax_amount = to_decimal(tax.get("amount"))
+            tax_amount = to_decimal(tax.get("amount")) * line_xr
             if tax_amount == 0:
                 continue
 
@@ -305,7 +327,7 @@ def transform_sales_invoice(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
 
             rows.append({
                 **line_base,
-                "note": tax.get("name") or tax.get("code") or "Tax",
+                "note": line.get("note"),
                 "debit": debit,
                 "credit": credit,
                 "amount": compute_realization(tax_code, debit, credit),

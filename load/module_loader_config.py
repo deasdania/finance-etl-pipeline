@@ -50,6 +50,13 @@ PURCHASE_REFERENCE_COLUMNS = [
     "purchase_id",
 ]
 
+# The service a sales_invoice line sold, from the payload's line_items[].product.
+# Named to match sales_detail, which carries the same pair for the workbook feed.
+SERVICE_COLUMNS = [
+    "service_code",
+    "service_name",
+]
+
 DECIMAL_COLUMNS = [
     "debit",
     "credit",
@@ -93,6 +100,7 @@ COMMON_UPDATE_COLUMNS = [
 
 SALES_UPDATE_COLUMNS = COMMON_UPDATE_COLUMNS + SALES_REFERENCE_COLUMNS
 PURCHASE_UPDATE_COLUMNS = COMMON_UPDATE_COLUMNS + PURCHASE_REFERENCE_COLUMNS
+SERVICE_UPDATE_COLUMNS = COMMON_UPDATE_COLUMNS + SERVICE_COLUMNS
 
 
 # --- Unified general ledger (gl) ---
@@ -116,9 +124,9 @@ MODULE_LOADER_CONFIG = {
     },
     "sales_invoice": {
         "model": SalesInvoice,
-        "allowed_columns": COMMON_COLUMNS,
+        "allowed_columns": COMMON_COLUMNS + SERVICE_COLUMNS,
         "required_fields": COMMON_REQUIRED_FIELDS,
-        "update_columns": COMMON_UPDATE_COLUMNS,
+        "update_columns": SERVICE_UPDATE_COLUMNS,
         "decimal_columns": DECIMAL_COLUMNS,
         "context": "sales_invoice",
     },
@@ -132,9 +140,9 @@ MODULE_LOADER_CONFIG = {
     },
     "sales_return": {
         "model": SalesReturn,
-        "allowed_columns": COMMON_COLUMNS + SALES_REFERENCE_COLUMNS,
+        "allowed_columns": COMMON_COLUMNS + SALES_REFERENCE_COLUMNS + SERVICE_COLUMNS,
         "required_fields": COMMON_REQUIRED_FIELDS,
-        "update_columns": SALES_UPDATE_COLUMNS,
+        "update_columns": SALES_UPDATE_COLUMNS + SERVICE_COLUMNS,
         "decimal_columns": DECIMAL_COLUMNS,
         "context": "sales_return",
     },

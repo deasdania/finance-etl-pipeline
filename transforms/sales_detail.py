@@ -96,7 +96,10 @@ def build_invoice_journal(lines: List[Dict[str, Any]],
             "date": head.get("date"),
             "contact": head.get("contact"),
             "description": source.get("description"),
-            "note": source.get("service"),
+            # `note` mirrors the source document's own note. The workbook has
+            # no such column, so it stays empty rather than repeating the
+            # service name, which `description`/`coa_name` already carry.
+            "note": None,
             "dept_code": source.get("dept_code"),
             "department": source.get("dept"),
             "project": None,

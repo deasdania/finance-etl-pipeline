@@ -20,7 +20,7 @@ config.set_section_option("alembic", "COST_DB_USER", os.getenv("COST_DB_USER", "
 config.set_section_option("alembic", "COST_DB_PASSWORD", os.getenv("COST_DB_PASSWORD", ""))
 config.set_section_option("alembic", "COST_DB_HOST", os.getenv("COST_DB_HOST", "localhost"))
 config.set_section_option("alembic", "COST_DB_PORT", os.getenv("COST_DB_PORT", "3306"))
-config.set_section_option("alembic", "COST_DB_NAME", os.getenv("COST_DB_NAME", "cost_distribution_db"))
+config.set_section_option("alembic", "COST_DB_NAME", os.getenv("COST_DB_NAME", "distribution"))
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)

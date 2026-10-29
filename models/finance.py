@@ -84,6 +84,13 @@ class SalesInvoice(FinanceBase, TransactionLineMixin):
     __tablename__ = "sales_invoice"
     id = Column(Integer, primary_key=True, autoincrement=True)
 
+    # The service sold on the line, from Zahir's `line_items[].product`. Named
+    # to match `sales_detail`, which carries the same pair for the workbook feed,
+    # so the two sales sources can be read side by side. Only rows that come from
+    # a line item carry them; the A/R row is the document's, not a service's.
+    service_code = Column(String(50), nullable=True, index=True)
+    service_name = Column(String(200), nullable=True)
+
     __table_args__ = (
         UniqueConstraint("source_id", "source_line_id", name="uq_sales_invoice_source_line"),
     )
@@ -92,6 +99,12 @@ class SalesInvoice(FinanceBase, TransactionLineMixin):
 class SalesReturn(FinanceBase, TransactionLineMixin, SalesReferenceMixin):
     __tablename__ = "sales_return"
     id = Column(Integer, primary_key=True, autoincrement=True)
+
+    # The service being returned, from `line_items[].product` — the same pair
+    # sales_invoice carries, so a return can be grouped against the sale it
+    # reverses. Only rows raised from a line item have one.
+    service_code = Column(String(50), nullable=True, index=True)
+    service_name = Column(String(200), nullable=True)
 
     __table_args__ = (
         UniqueConstraint("source_id", "source_line_id", name="uq_sales_return_source_line"),
@@ -333,8 +346,21 @@ class Department(FinanceBase):
     dept_code = Column(String(50), primary_key=True)
     dept_name = Column(String(200), nullable=False)
 
-    created_at = Column(DateTime, nullable=True)
-    updated_at = Column(DateTime, nullable=True)
+    # `created_at` is when the department was first inserted and is never written
+    # again; `updated_at` is when one of its values last actually changed. Both
+    # are maintained by the *database* (column default, and a BEFORE UPDATE
+    # trigger that compares old against new — see migration c4f1a07e35d9), so a
+    # row edited by hand in SQL is stamped exactly like one the loader wrote, and
+    # an UPDATE that rewrites the same name is not recorded as a change.
+    #
+    # Stamps are Jakarta local time (WIB), the clock `periods.now_jakarta`
+    # returns. The Python-side default below keeps the same clock on backends
+    # without the trigger (the test suite's SQLite); the migration is the
+    # authoritative schema.
+    created_at = Column(DateTime, nullable=False, default=now_jakarta,
+                        server_default=func.now())
+    updated_at = Column(DateTime, nullable=False, default=now_jakarta,
+                        server_default=func.now())
 
     __table_args__ = (
         UniqueConstraint("dept_name", name="uq_department_name"),
