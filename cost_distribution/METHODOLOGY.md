@@ -30,14 +30,20 @@ Excel workbook exactly.
 
 ## The rule → basis mechanism
 
-1. **Which bucket?** Each originating department maps to a *profit-centre bucket*
-   via the `PC` master (e.g. *Head Quarter*, *Laboratory Operation Support*).
-2. **Which method?** The pair **(Account Code, Account Name, bucket)** looks up a
-   *distribution method* in the `LOGIC` rule table (e.g. `FTE - Head Office`,
-   `Revenue HO`, `Lab Distribution`). No rule ⇒ **direct charge**.
-3. **What split?** The method looks up its receiving departments and percentages
-   in the `ALLOCATION` basis table. `Lab Distribution` splits differ by account,
-   so it is keyed on the account name as well.
+Every join below runs on **codes** — `Dept Code` for a department, `Account
+Code` for an account. Names are labels, re-read from the `PC`/`COA` master for
+the code, so a rename changes what a row says and never where its money goes. A
+basis row stored with only a name has its code resolved once, through the
+master's current names and `Config.dept_aliases` (former names).
+
+1. **Which bucket?** Each originating department's code maps to a *profit-centre
+   bucket* via the `PC` master (e.g. *Head Quarter*, *Laboratory Operation Support*).
+2. **Which method?** The pair **(Account Code, bucket)** looks up a *distribution
+   method* in the `LOGIC` rule table (e.g. `FTE - Head Office`, `Revenue HO`,
+   `Lab Distribution`). No rule ⇒ **direct charge**.
+3. **What split?** The method looks up its receiving departments (by code) and
+   percentages in the `ALLOCATION` basis table. `Lab Distribution` splits differ
+   by account, so it is keyed on the account code as well.
 4. **Enrich.** Each output row gets the receiving department's `Dept_div`/`PC`
    and the account's reporting line — its `Reporting Code`, name and label, all
    read from the `COA` master.
@@ -238,7 +244,7 @@ written by every path that fills the table — `--import-basis`, `--recompute-ba
 and `--rebuild-allocation` — so it can never drift from the method it describes.
 A method that is neither FTE- nor revenue-driven is `Fixed` by definition.
 
-> `Lab Distribution` sums to 31, not 1 — it is keyed on *(method × Account Name)*,
+> `Lab Distribution` sums to 31, not 1 — it is keyed on *(method × Account Code)*,
 > so each of its 31 accounts sums to 1.0 across the three labs. That is correct,
 > not a broken percentage set.
 

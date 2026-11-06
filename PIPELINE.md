@@ -267,9 +267,20 @@ make cost-check  P=SEP-2026     # sama tapi read-only
 make cost-close  P=SEP-2026 note="audit sign-off"
 ```
 
-`make cost-update` menjalankan empat langkah berurutan. Periode yang sudah
+`make cost-update` menjalankan lima langkah berurutan. Periode yang sudah
 di-`cost-close` terkunci dari penulisan sampai dibuka lagi dengan
 `make cost-reopen`.
+
+**Kunci = kode, bukan nama.** Departemen digabung lewat `dept_code` (kolom
+`basis_fte.dept_code`, `basis_rev.dept_code`, `basis_allocation.new_dept_code`,
+`basis_fixed.new_dept_code`) dan akun lewat `account_code` (LOGIC, serta
+`account_code` untuk baris Lab Distribution). Nama hanya label, dibaca ulang
+dari `basis_pc`/`basis_coa`, jadi rename tidak mengubah ke mana biaya pergi.
+Baris yang kodenya kosong mendapat kode dari namanya (nama di master + nama
+lama di `Config.dept_aliases`); kalau ada baris berbobot yang namanya tidak
+dikenal, run berhenti dan menyebut namanya. Simpan kodenya permanen dengan
+`make cost-fill-codes` (atau `P=OCT-2026` untuk satu bulan) — hanya mengisi
+kode yang kosong, tidak mengubah angka.
 
 Detail metodologinya di `cost_distribution/METHODOLOGY.md`.
 

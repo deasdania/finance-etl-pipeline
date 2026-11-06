@@ -215,7 +215,10 @@ class BasisLogic(CostDistributionBase, _RefMixin):
 class BasisAllocation(CostDistributionBase, _PeriodMixin):
     """Split-factor table (workbook sheet ``ALLOCATION``).
 
-    ``account_name`` is only populated for the ``Lab Distribution`` method.
+    Keyed on codes: ``new_dept_code`` is the receiving department and
+    ``account_code`` the account a ``Lab Distribution`` row is stated for (NULL
+    on every other method). ``new_dept`` / ``account_name`` are labels, restated
+    from basis_pc / basis_coa on read, so a rename never breaks a join.
     """
     __tablename__ = "basis_allocation"
     distribution = Column(String(100), nullable=True, index=True)  # method
@@ -223,7 +226,9 @@ class BasisAllocation(CostDistributionBase, _PeriodMixin):
     # 'basis_rev' (revenue share) or 'Fixed' (hand-maintained, never recomputed).
     # Derived from the method — see cost_distribution.basis.basis_of.
     basis = Column(String(20), nullable=True, index=True)
+    account_code = Column(String(50), nullable=True, index=True)
     account_name = Column(String(200), nullable=True, index=True)
+    new_dept_code = Column(String(50), nullable=True, index=True)
     new_dept = Column(String(200), nullable=True, index=True)
     # High precision: FTE/Revenue shares are repeating decimals that must sum to
     # exactly 1 per method, or the allocation no longer ties out to source.
@@ -250,7 +255,10 @@ class BasisFixed(CostDistributionBase, _RefMixin):
     # that joins on it, naming a different account per row; every other method
     # applies to whatever the LOGIC rule routed to it and says so with the
     # "All Account" label (blank means the same thing on rows written before it).
+    # Joined on account_code / new_dept_code; the names beside them are labels.
+    account_code = Column(String(50), nullable=True, index=True)
     account_name = Column(String(200), nullable=True, index=True)
+    new_dept_code = Column(String(50), nullable=True, index=True)
     new_dept = Column(String(200), nullable=True, index=True)
     # Same precision as basis_allocation — these values are copied into it.
     percentage = Column(Numeric(30, 20), nullable=True)
@@ -263,6 +271,8 @@ class BasisFTE(CostDistributionBase, _PeriodMixin):
     hc = Column(Numeric(18, 6), nullable=True)
     name = Column(String(200), nullable=True)
     employee_no = Column(String(50), nullable=True, index=True)
+    # The headcount is shared out by dept_code; dept is the label beside it.
+    dept_code = Column(String(50), nullable=True, index=True)
     dept = Column(String(200), nullable=True, index=True)
     div = Column(String(200), nullable=True)
     pc = Column(String(200), nullable=True)
@@ -273,6 +283,9 @@ class BasisFTE(CostDistributionBase, _PeriodMixin):
 class BasisREV(CostDistributionBase, _PeriodMixin):
     """Revenue basis (workbook sheet ``REV``) — basis for Revenue-* recompute."""
     __tablename__ = "basis_rev"
+    # The receiving department: revenue shares are keyed on dept_code; div is
+    # its name.
+    dept_code = Column(String(50), nullable=True, index=True)
     div = Column(String(200), nullable=True, index=True)
     pc = Column(String(200), nullable=True)
     location = Column(String(200), nullable=True)

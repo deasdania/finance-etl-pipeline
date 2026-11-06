@@ -1,4 +1,4 @@
-.PHONY: venv install run test clean migrate-source migrate-finance migrate rollback-source rollback-finance revision-source revision-finance cost-update cost-rev cost-check cost-seed cost-fixed cost-close cost-reopen migrate-cost sales-post sales-status sales-check sales-import sales-dist sales-dist-check sales-dist-seed cash-flow cash-flow-inputs
+.PHONY: venv install run test clean migrate-source migrate-finance migrate rollback-source rollback-finance revision-source revision-finance cost-update cost-rev cost-check cost-seed cost-fixed cost-fill-codes cost-close cost-reopen migrate-cost sales-post sales-status sales-check sales-import sales-dist sales-dist-check sales-dist-seed cash-flow cash-flow-inputs
 
 venv:
 	python3 -m venv venv
@@ -126,6 +126,15 @@ cost-check:
 cost-fixed:
 	@test -n "$(P)" || { echo "Usage: make cost-fixed P=JUL-2026"; exit 1; }
 	venv/bin/python -m cost_distribution.pipeline --import-fixed --period $(P)
+
+# Write the department/account code into basis rows stored with only a name.
+# The engine joins on codes; a row without one gets it from its name on every
+# read, so this changes no figure — it makes the code part of the stored row.
+# Only blank codes are filled, so it is safe to re-run.
+# Usage: make cost-fill-codes            (every month)
+#        make cost-fill-codes P=OCT-2026 (one month)
+cost-fill-codes:
+	venv/bin/python -m cost_distribution.pipeline --fill-codes $(if $(P),--period $(P))
 
 # Seed a brand-new month from the workbook. Run ONCE, before editing the basis —
 # it replaces that period's basis_allocation/basis_fte/basis_rev. Do NOT run it

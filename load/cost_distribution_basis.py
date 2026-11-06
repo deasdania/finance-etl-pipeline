@@ -13,6 +13,7 @@ never mixes months.
 """
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Dict
@@ -26,6 +27,8 @@ from models.cost_distribution import (
     BasisPC, BasisCOA, BasisLogic, BasisAllocation, BasisFixed, BasisFTE,
     BasisREV, BasisRL,
 )
+
+logger = logging.getLogger("cost_distribution")
 
 # Policy tables are global (no period, change only on a policy change); the rest
 # are month-scoped. Kept in sync with the mixins in models.cost_distribution.
@@ -59,16 +62,18 @@ BASIS_TABLES = {
     }),
     "ALLOCATION": (BasisAllocation, {
         "distribution": "Distribution", "basis": "Basis",
-        "account_name": "Account Name",
-        "new_dept": "New Dept", "percentage": "Percentage",
+        "account_code": "Account Code", "account_name": "Account Name",
+        "new_dept_code": "New Dept Code", "new_dept": "New Dept",
+        "percentage": "Percentage",
     }),
     "FTE": (BasisFTE, {
         "fte": "FTE", "hc": "HC", "name": "Name", "employee_no": "Employee_No.",
-        "dept": "Dept", "div": "Div", "pc": "PC", "location": "Location",
-        "location_detail": "Location Detail",
+        "dept_code": "Dept Code", "dept": "Dept", "div": "Div", "pc": "PC",
+        "location": "Location", "location_detail": "Location Detail",
     }),
     "REV": (BasisREV, {
-        "div": "Div", "pc": "PC", "location": "Location", "amount": "Amount",
+        "dept_code": "Dept Code", "div": "Div", "pc": "PC", "location": "Location",
+        "amount": "Amount",
         "pct_certification_services": "Percentage Certification Services",
         "pct_ho": "Percentage HO", "pct_all": "Percentage All",
     }),
@@ -141,6 +146,12 @@ def import_basis_from_workbook(cfg, period: str, engine, chunk_size: int = 1000,
                 session.bulk_insert_mappings(model, records[i:i + chunk_size])
             counts[sheet] = len(records)
         session.commit()
+    # The workbook names departments and accounts but carries no codes for the
+    # monthly sheets; store them now, while the names still resolve.
+    filled = fill_basis_codes(cfg, engine, period)
+    if filled["unresolved"]:
+        logger.warning("seeded %s with names that resolve to no code: %s",
+                       period, filled["unresolved"])
     return counts
 
 
@@ -209,7 +220,9 @@ def persist_allocation(period: str, refreshed_alloc: pd.DataFrame, engine,
             records.append({
                 "distribution": _clean(row.get("Distribution")),
                 "basis": _clean(row.get("Basis")),
+                "account_code": _clean(row.get("Account Code")),
                 "account_name": _clean(row.get("Account Name")),
+                "new_dept_code": _clean(row.get("New Dept Code")),
                 "new_dept": _clean(row.get("New Dept")),
                 "percentage": _clean(row.get("Percentage")),
                 "period": period_date,
@@ -236,7 +249,9 @@ def persist_allocation(period: str, refreshed_alloc: pd.DataFrame, engine,
 # the recompute alongside the derived rows.
 FIXED_COLMAP = {
     "distribution": "Distribution",
+    "account_code": "Account Code",
     "account_name": "Account Name",
+    "new_dept_code": "New Dept Code",
     "new_dept": "New Dept",
     "percentage": "Percentage",
 }
@@ -286,7 +301,9 @@ def import_fixed_from_allocation(period: str, engine, chunk_size: int = 1000) ->
 
         records = [{
             "distribution": r.distribution,
+            "account_code": r.account_code,
             "account_name": r.account_name,
+            "new_dept_code": r.new_dept_code,
             "new_dept": r.new_dept,
             "percentage": r.percentage,
             "created_at": now,
@@ -299,6 +316,86 @@ def import_fixed_from_allocation(period: str, engine, chunk_size: int = 1000) ->
         session.commit()
 
     return len(records)
+
+
+# ---------------------------------------------------------------------------
+# Codes for rows stored with only a name
+# ---------------------------------------------------------------------------
+# (model, code column, name column it is resolved from)
+_DEPT_CODE_COLUMNS = (
+    (BasisFTE, "dept_code", "dept"),
+    (BasisREV, "dept_code", "div"),
+    (BasisAllocation, "new_dept_code", "new_dept"),
+    (BasisFixed, "new_dept_code", "new_dept"),
+)
+
+
+def _global_frame(session, sheet: str) -> pd.DataFrame:
+    model, colmap = BASIS_TABLES[sheet]
+    rows = session.query(model).all()
+    return pd.DataFrame([{src: getattr(r, orm) for orm, src in colmap.items()} for r in rows],
+                        columns=list(colmap.values()))
+
+
+def fill_basis_codes(cfg, engine, period: str | None = None) -> Dict[str, object]:
+    """Write the department / account code into basis rows that carry only a name.
+
+    The engine joins on codes and resolves a missing one from the name on every
+    read, so this changes no figure; it makes the code part of the stored row,
+    so it no longer depends on the name staying resolvable. Only NULL codes are
+    filled — a code already stored is never overwritten, which also makes this
+    idempotent.
+
+    ``period`` limits the month-scoped tables to that month; without it every
+    month is filled, closed ones included — the code is a key beside the row,
+    not a change to what the month allocated. basis_fixed (global) is always
+    included. Returns per-table fill counts and the names left unresolved.
+    """
+    from cost_distribution.basis import account_name_to_code, dept_name_to_code, norm_key
+
+    Session = sessionmaker(bind=engine, future=True)
+    report: Dict[str, object] = {"unresolved": {}}
+    with Session() as session:
+        pc = _global_frame(session, "PC")
+        by_dept = dept_name_to_code(cfg, pc)
+        by_acct = account_name_to_code(cfg, _global_frame(session, "COA"),
+                                       _global_frame(session, "LOGIC"))
+
+        for model, code_col, name_col in _DEPT_CODE_COLUMNS:
+            q = session.query(model).filter(getattr(model, code_col).is_(None))
+            if period is not None and hasattr(model, "period"):
+                q = q.filter(model.period == period_to_date(period))
+            updates, lost = [], {}
+            for r in q.all():
+                name = getattr(r, name_col)
+                code = by_dept.get(norm_key(name)) if name is not None else None
+                if code is None:
+                    lost[name] = lost.get(name, 0) + 1
+                else:
+                    updates.append({"id": r.id, code_col: code})
+            session.bulk_update_mappings(model, updates)
+            report[model.__tablename__] = len(updates)
+            if lost:
+                report["unresolved"][model.__tablename__] = lost
+
+        for model in (BasisAllocation, BasisFixed):
+            q = session.query(model).filter(model.distribution == cfg.lab_distribution_method,
+                                            model.account_code.is_(None))
+            if period is not None and hasattr(model, "period"):
+                q = q.filter(model.period == period_to_date(period))
+            updates, lost = [], {}
+            for r in q.all():
+                code = by_acct.get(norm_key(r.account_name)) if r.account_name else None
+                if code is None:
+                    lost[r.account_name] = lost.get(r.account_name, 0) + 1
+                else:
+                    updates.append({"id": r.id, "account_code": code})
+            session.bulk_update_mappings(model, updates)
+            report[f"{model.__tablename__}.account_code"] = len(updates)
+            if lost:
+                report["unresolved"][f"{model.__tablename__}.account_code"] = lost
+        session.commit()
+    return report
 
 
 def latest_allocation_period(engine, before: str | None = None):
@@ -332,6 +429,7 @@ def persist_rev(period: str, refreshed_rev: pd.DataFrame, engine,
     with Session() as session:
         session.execute(delete(BasisREV).where(BasisREV.period == period_date))
         records = [{
+            "dept_code": _clean(row.get("Dept Code")),
             "div": _clean(row.get("Div")),
             "pc": _clean(row.get("PC")),
             "location": _clean(row.get("Location")),

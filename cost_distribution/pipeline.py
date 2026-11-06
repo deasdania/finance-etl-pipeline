@@ -25,6 +25,7 @@ from typing import Dict
 import numpy as np
 import pandas as pd
 
+from cost_distribution.basis import attach_codes, dept_name_to_code
 from cost_distribution.config import (
     Config, OUTPUT_COLUMNS, OUTPUT_HEADERS, load_config,
 )
@@ -68,23 +69,22 @@ def _norm(series: pd.Series) -> pd.Series:
 # ---------------------------------------------------------------------------
 @dataclass
 class Lookups:
-    dept_to_bucket: Dict[str, str]          # norm(Dept) -> PC bucket
-    dept_to_div: Dict[str, str]             # norm(Dept) -> Div
-    dept_to_pc: Dict[str, str]              # norm(Dept) -> PC
-    dept_to_code: Dict[str, str]            # norm(Dept) -> Dept Code
+    # Every department lookup is keyed on Dept Code. The one name-keyed map,
+    # dept_to_code, only gives a code to a GL line that arrives without one.
+    dept_to_code: Dict[str, str]            # norm(Dept) / alias -> Dept Code
     code_to_bucket: Dict[str, str]          # Dept Code -> PC bucket
     code_to_div: Dict[str, str]             # Dept Code -> Div
     code_to_pc: Dict[str, str]              # Dept Code -> PC
-    code_to_dept: Dict[str, str]            # Dept Code -> Dept (canonical name)
+    code_to_dept: Dict[str, str]            # Dept Code -> Dept (current name)
     code_to_reporting: Dict[str, str]       # Account Code -> Reporting Line
     code_to_reporting_code: Dict[str, str]  # Account Code -> Reporting Code
     code_to_reporting_acct: Dict[str, str]  # Account Code -> Reporting Account
-    rule: pd.DataFrame                      # LOGIC with norm keys
+    rule: pd.DataFrame                      # LOGIC keyed (Account Code, bucket)
     alloc_lab: pd.DataFrame                 # ALLOCATION rows for Lab Distribution
     alloc_other: pd.DataFrame               # ALLOCATION rows for all other methods
-    pc_depts: set                           # norm(Dept) present in PC
+    pc_codes: set                           # Dept Code present in PC
     coa_codes: set                          # Account Code present in COA
-    sweep_depts: set                        # norm(Dept) in the overhead sweep bucket
+    sweep_codes: set                        # Dept Code in the overhead sweep bucket
 
 
 # ---------------------------------------------------------------------------
@@ -154,27 +154,20 @@ def build_lookups(cfg: Config, sheets: Dict[str, pd.DataFrame]) -> Lookups:
     pc = sheets["PC"].copy()
     coa = sheets["COA"].copy()
     logic = sheets["LOGIC"].copy()
-    alloc = sheets["ALLOCATION"].copy()
+    # ALLOCATION keyed on New Dept Code (and Account Code for Lab Distribution),
+    # resolved from the names for rows stored without them.
+    alloc = attach_codes(cfg, "ALLOCATION", sheets["ALLOCATION"], sheets)
 
-    pc["_dept_key"] = _norm(pc["Dept"])
-    dept_to_bucket = dict(zip(pc["_dept_key"], _strip(pc["PC"])))
-    dept_to_div = dict(zip(pc["_dept_key"], _strip(pc["Div"])))
-    dept_to_pc = dict(zip(pc["_dept_key"], _strip(pc["PC"])))
-    dept_to_code = (dict(zip(pc["_dept_key"], _strip(pc["Dept Code"])))
-                    if "Dept Code" in pc.columns else {})
-
-    # The same three lookups keyed on the department *code*. The code is what
-    # survives a rename — "Automotive (…Technical Ops)" became "Automotive" and
-    # "CERTIFICATION SERVICES" became "System Certification Services", leaving
-    # ledger rows whose stored name no longer appears in the PC master at all.
-    if "Dept Code" in pc.columns:
-        code_key = _strip(pc["Dept Code"])
-        code_to_bucket = dict(zip(code_key, _strip(pc["PC"])))
-        code_to_div = dict(zip(code_key, _strip(pc["Div"])))
-        code_to_pc = dict(zip(code_key, _strip(pc["PC"])))
-        code_to_dept = dict(zip(code_key, _strip(pc["Dept"])))
-    else:
-        code_to_bucket = code_to_div = code_to_pc = code_to_dept = {}
+    # Departments are keyed on their *code*. The code is what survives a rename —
+    # seven departments were renamed on 2026-10-01 alone, and "System
+    # Certification Services" is today D01's name but was D010's — so a name
+    # tells you what to print, never where the money goes.
+    dept_to_code = dept_name_to_code(cfg, pc)
+    code_key = _strip(pc["Dept Code"])
+    code_to_bucket = dict(zip(code_key, _strip(pc["PC"])))
+    code_to_div = dict(zip(code_key, _strip(pc["Div"])))
+    code_to_pc = dict(zip(code_key, _strip(pc["PC"])))
+    code_to_dept = dict(zip(code_key, _strip(pc["Dept"])))
 
     coa_code = _strip(coa["Code"])
     code_to_reporting = dict(zip(coa_code, _strip(coa["Reporting Line"])))
@@ -192,54 +185,50 @@ def build_lookups(cfg: Config, sheets: Dict[str, pd.DataFrame]) -> Lookups:
     code_to_reporting_code = dict(zip(coa_code, rep_code))
     code_to_reporting_acct = dict(zip(coa_code, rep_acct))
 
-    # LOGIC composite rule key: (Account Code, Account Name, bucket). A single
-    # (Account Code, bucket) can carry different methods per account name — e.g.
-    # 7201-00-000 under Head Quarter is Revenue HO for "…Car Vehicle" but
-    # FTE - Head Office for "…Off. Building" — so Account Name is part of the key.
+    # LOGIC rule key: (Account Code, bucket). The account name used to be part of
+    # the key, which made a renamed account silently stop matching its rule and
+    # fall through to a direct charge. The code alone identifies the account; a
+    # rule stated twice under two spellings of one name is the same rule.
     logic["_code_key"] = _strip(logic["Account Code"])
-    logic["_acct_key"] = _norm(logic["Account Name"])
     logic["_bucket_key"] = _norm(logic["PC"])
     logic["Distribution"] = _strip(logic["Distribution"])
-    dupes = logic.duplicated(subset=["_code_key", "_acct_key", "_bucket_key"], keep=False)
+    logic = logic.drop_duplicates(subset=["_code_key", "_bucket_key", "Distribution"])
+    # Where one (code, bucket) still names two methods, the row that calls the
+    # account by its COA name is the rule; the other states a name the code does
+    # not carry. The V.05 workbook lists "…Leasing Car Vehicle" under 7201 (COA:
+    # "…Leasing Off. Building"), a row that under the old name-keyed join never
+    # matched a ledger line — dropping it keeps that behaviour.
+    clash = logic.duplicated(subset=["_code_key", "_bucket_key"], keep=False)
+    if clash.any():
+        coa_name = dict(zip(_strip(coa["Code"]), _norm(coa["Account Name"])))
+        misnamed = clash & (_norm(logic["Account Name"]) != logic["_code_key"].map(coa_name))
+        if misnamed.any():
+            logger.warning("LOGIC: %d rule(s) ignored — they name an account their code "
+                           "does not carry: %s", int(misnamed.sum()),
+                           logic.loc[misnamed, ["Account Code", "Account Name", "PC"]]
+                           .values.tolist()[:5])
+            logic = logic[~misnamed]
+    dupes = logic.duplicated(subset=["_code_key", "_bucket_key"], keep=False)
     if dupes.any():
         sample = logic.loc[dupes, ["Account Code", "Account Name", "PC", "Distribution"]].head(10)
         raise ValueError(
-            f"Ambiguous LOGIC rule keys (Account Code, Account Name, PC bucket) — "
-            f"{int(dupes.sum())} rows:\n{sample}"
+            f"Ambiguous LOGIC rules — one (Account Code, PC bucket) routed to more "
+            f"than one method, {int(dupes.sum())} rows:\n{sample}"
         )
-    rule = logic[["_code_key", "_acct_key", "_bucket_key", "Distribution"]].rename(
+    rule = logic[["_code_key", "_bucket_key", "Distribution"]].rename(
         columns={"Distribution": _METHOD}
     )
 
-    # ALLOCATION split into the account-name-conditional branch and the rest.
+    # ALLOCATION split into the account-conditional branch and the rest. ("All
+    # Account" on a Lab row is refused by attach_codes.)
     alloc["Distribution"] = _strip(alloc["Distribution"])
-    alloc["New Dept"] = _strip(alloc["New Dept"])
     alloc["Percentage"] = pd.to_numeric(alloc["Percentage"], errors="raise")
-    alloc["_acct_key"] = _norm(alloc["Account Name"])
     is_lab = alloc["Distribution"] == cfg.lab_distribution_method
-
-    # "All Account" says the split holds for every account. Only Lab Distribution
-    # keys on the account name, so for every other method the label is a statement
-    # of intent the join never reads — but on a Lab row it would be looked up as an
-    # account literally called that, match nothing, and send the line to rejects.
-    all_accounts = _norm(pd.Series([cfg.all_accounts_label])).iloc[0]
-    lab_wildcards = alloc.loc[is_lab & (alloc["_acct_key"] == all_accounts), "New Dept"]
-    if len(lab_wildcards):
-        raise ValueError(
-            f"{cfg.lab_distribution_method} splits by account, so {cfg.all_accounts_label!r} "
-            f"is not a valid Account Name for it ({len(lab_wildcards)} row(s): "
-            f"{', '.join(map(str, lab_wildcards.head(5)))}). Name the accounts, or use a "
-            f"method that applies to all of them."
-        )
-    alloc.loc[~is_lab & (alloc["_acct_key"] == all_accounts), "_acct_key"] = pd.NA
 
     alloc_lab = alloc[is_lab].copy()
     alloc_other = alloc[~is_lab].copy()
 
     return Lookups(
-        dept_to_bucket=dept_to_bucket,
-        dept_to_div=dept_to_div,
-        dept_to_pc=dept_to_pc,
         dept_to_code=dept_to_code,
         code_to_bucket=code_to_bucket,
         code_to_div=code_to_div,
@@ -251,10 +240,10 @@ def build_lookups(cfg: Config, sheets: Dict[str, pd.DataFrame]) -> Lookups:
         rule=rule,
         alloc_lab=alloc_lab,
         alloc_other=alloc_other,
-        pc_depts=set(pc["_dept_key"].dropna()),
+        pc_codes=set(code_key.dropna()),
         coa_codes=set(coa_code.dropna()),
-        sweep_depts=set(pc.loc[_norm(pc["PC"]) == _norm(
-            pd.Series([cfg.overhead_sweep_pc])).iloc[0], "_dept_key"].dropna()),
+        sweep_codes=set(code_key[_norm(pc["PC"]) == _norm(
+            pd.Series([cfg.overhead_sweep_pc])).iloc[0]].dropna()),
     )
 
 
@@ -290,36 +279,28 @@ def resolve_rule(cfg: Config, gl: pd.DataFrame, lk: Lookups) -> pd.DataFrame:
     # Step A — bucket + reporting line/code (all three from COA, keyed on the
     # account code, per the INFO sheet's column sources).
     #
-    # The bucket is resolved from the department *code* where the feed supplies
-    # one, and from the name only as a fallback. Codes outlive renames; names do
-    # not. Feeds without a code (sales_detail) still resolve by name, so the
-    # fallback is load-bearing, not defensive.
-    dept_key = _norm(df["Dept"])
-    by_name = dept_key.map(lk.dept_to_bucket)
-    if "Dept Code" in df.columns and lk.code_to_bucket:
-        df["Dept Code"] = _strip(df["Dept Code"])
-        by_code = df["Dept Code"].map(lk.code_to_bucket)
-        df[_BUCKET] = by_code.fillna(by_name)
-        disagreed = int((by_code.notna() & by_name.notna() & (by_code != by_name)).sum())
-        if disagreed:
-            logger.info("bucket taken from the department code on %d line(s) where "
-                        "the stored name says otherwise (renamed departments)",
-                        disagreed)
-        rescued = int((by_code.notna() & by_name.isna()).sum())
-        if rescued:
-            logger.info("department code resolved %d line(s) whose name is not in "
-                        "the PC master", rescued)
-    else:
-        df[_BUCKET] = by_name
+    # The bucket is read off the department *code*. A line that arrives without
+    # one, or with a code the PC master does not know, gets it from its name —
+    # feeds without a code (sales_detail) depend on that, so it is load-bearing,
+    # not defensive. From here on the code is the only department key.
+    if "Dept Code" not in df.columns:
+        df["Dept Code"] = pd.NA
+    df["Dept Code"] = _strip(df["Dept Code"]).replace("", pd.NA)
+    by_name = _norm(df["Dept"]).map(lk.dept_to_code)
+    fallback = ~df["Dept Code"].isin(lk.pc_codes) & by_name.notna()
+    if fallback.any():
+        logger.info("department code taken from the name on %d line(s) that carried "
+                    "none the PC master knows", int(fallback.sum()))
+        df.loc[fallback, "Dept Code"] = by_name[fallback]
+    df[_BUCKET] = df["Dept Code"].map(lk.code_to_bucket)
     df["Reporting Account Name"] = df["Account Code"].map(lk.code_to_reporting)
     df["Reporting Code"] = df["Account Code"].map(lk.code_to_reporting_code)
     df["Reporting Account"] = df["Account Code"].map(lk.code_to_reporting_acct)
 
-    # Step B — resolve method on (Account Code, Account Name, bucket).
+    # Step B — resolve method on (Account Code, bucket).
     df["_code_key"] = df["Account Code"]
-    df["_acct_key"] = _norm(df["Account Name"])
     df["_bucket_key"] = _norm(df[_BUCKET])
-    df = df.merge(lk.rule, on=["_code_key", "_acct_key", "_bucket_key"], how="left")
+    df = df.merge(lk.rule, on=["_code_key", "_bucket_key"], how="left")
 
     return df
 
@@ -334,6 +315,7 @@ def distribute(cfg: Config, resolved: pd.DataFrame, lk: Lookups):
     to_dist = resolved[~is_direct].copy()
 
     # -- Direct charges: one row, New Dept = Dept, Percentage = 1 -----------
+    direct["New Dept Code"] = direct["Dept Code"]
     direct["New Dept"] = direct["Dept"]
     direct["Percentage"] = 1.0
     direct["Allocation"] = direct["Amount"]
@@ -344,25 +326,25 @@ def distribute(cfg: Config, resolved: pd.DataFrame, lk: Lookups):
     other_src = to_dist[~is_lab].copy()
 
     # Non-lab: join on method only.
-    other_alloc = lk.alloc_other[["Distribution", "New Dept", "Percentage"]]
+    other_alloc = lk.alloc_other[["Distribution", "New Dept Code", "New Dept", "Percentage"]]
     other_j = other_src.merge(
         other_alloc, left_on=_METHOD, right_on="Distribution", how="left"
     )
 
-    # Lab: join on method AND normalised Account Name.
-    lab_src["_acct_key"] = _norm(lab_src["Account Name"])
-    lab_alloc = lk.alloc_lab[["Distribution", "_acct_key", "New Dept", "Percentage"]]
+    # Lab: join on method AND account code.
+    lab_alloc = lk.alloc_lab[["Distribution", "Account Code", "New Dept Code", "New Dept",
+                              "Percentage"]].rename(columns={"Account Code": "_alloc_acct"})
     lab_j = lab_src.merge(
         lab_alloc,
-        left_on=[_METHOD, "_acct_key"],
-        right_on=["Distribution", "_acct_key"],
+        left_on=[_METHOD, "Account Code"],
+        right_on=["Distribution", "_alloc_acct"],
         how="left",
-    )
+    ).drop(columns="_alloc_acct")
 
     distributed = pd.concat([other_j, lab_j], ignore_index=True)
 
     # A resolved method with no ALLOCATION match => reject (do not drop).
-    unmatched = distributed["New Dept"].isna()
+    unmatched = distributed["New Dept Code"].isna()
     rejects = distributed[unmatched].copy()
     distributed = distributed[~unmatched].copy()
     distributed["Allocation"] = distributed["Amount"] * distributed["Percentage"]
@@ -376,29 +358,17 @@ def distribute(cfg: Config, resolved: pd.DataFrame, lk: Lookups):
 # ---------------------------------------------------------------------------
 def enrich(children: pd.DataFrame, lk: Lookups) -> pd.DataFrame:
     df = children.copy()
-    if "Dept Code" not in df.columns:
-        df["Dept Code"] = pd.NA
 
-    # Resolve the receiving department's code, then read Div/PC off *that*.
+    # Div/PC are read off the receiving department's *code*: a direct charge
+    # carries its line's code, a distributed row the one ALLOCATION gives it.
     #
-    # Going by name here is what put cost in the wrong profit centre: a direct
-    # charge takes its New Dept from the GL line's department name, and Zahir's
+    # Going by name here is what put cost in the wrong profit centre: Zahir's
     # callbacks still emit D010 under its former name — which happens to be the
     # current name of a different department, D01. The name lookup then landed
     # those lines in D01's profit centre.
-    #
-    # A direct charge keeps the originating code exactly; a distributed row is
-    # named by ALLOCATION, so its code is resolved from that name.
-    new_dept_key = _norm(df["New Dept"])
-    by_name = new_dept_key.map(lk.dept_to_code)
-    is_direct = df[_METHOD].isna()
-    df["New Dept Code"] = _strip(df["Dept Code"]).where(is_direct, by_name)
-    if lk.dept_to_code:
-        df["New Dept Code"] = df["New Dept Code"].fillna(by_name)
-
     code_key = _strip(df["New Dept Code"])
-    df["Div"] = code_key.map(lk.code_to_div).fillna(new_dept_key.map(lk.dept_to_div))
-    df["PC"] = code_key.map(lk.code_to_pc).fillna(new_dept_key.map(lk.dept_to_pc))
+    df["Div"] = code_key.map(lk.code_to_div)
+    df["PC"] = code_key.map(lk.code_to_pc)
     # Show the department the code actually names, so the row is self-consistent.
     canonical = code_key.map(lk.code_to_dept)
     renamed = int((canonical.notna() & (canonical != _strip(df["New Dept"]))).sum())
@@ -424,7 +394,7 @@ def enrich(children: pd.DataFrame, lk: Lookups) -> pd.DataFrame:
     df["period"] = date_to_period_series(df["Date"])
 
     # Deterministic ordering: source line, then receiving dept.
-    df = df.sort_values([_GL_ID, "New Dept"], kind="stable").reset_index(drop=True)
+    df = df.sort_values([_GL_ID, "New Dept Code"], kind="stable").reset_index(drop=True)
     return df
 
 
@@ -432,7 +402,7 @@ def enrich(children: pd.DataFrame, lk: Lookups) -> pd.DataFrame:
 # 6. Overhead sweep (Step E — new in V.05)
 # ---------------------------------------------------------------------------
 def overhead_weights(cfg: Config, lk: Lookups) -> pd.Series:
-    """Receiving dept -> share of the overhead pool (index keeps roster order).
+    """Receiving Dept Code -> share of the overhead pool (index keeps roster order).
 
     The roster is ``overhead_basis_method``'s ALLOCATION rows minus the swept
     (administrative) depts, renormalised over what is left and rounded to the
@@ -446,8 +416,8 @@ def overhead_weights(cfg: Config, lk: Lookups) -> pd.Series:
             f"Overhead sweep needs ALLOCATION method {cfg.overhead_basis_method!r}, "
             f"which has no rows. Disable it with --no-overhead or fix the basis."
         )
-    keep = basis[~_norm(basis["New Dept"]).isin(lk.sweep_depts)]
-    share = keep.groupby("New Dept", sort=False)["Percentage"].sum()
+    keep = basis[~basis["New Dept Code"].isin(lk.sweep_codes)]
+    share = keep.groupby("New Dept Code", sort=False)["Percentage"].sum()
     total = float(share.sum())
     if total <= 0:
         raise ValueError(
@@ -486,8 +456,8 @@ def sweep_overhead(cfg: Config, out: pd.DataFrame, lk: Lookups) -> pd.DataFrame:
         # are stored positive, so revenue enters the pool with its sign flipped.
         net = np.where(is_credit_balance(cfg, grp["Code"]),
                        -grp["Allocation"], grp["Allocation"])
-        swept = grp.assign(_net=net)[_norm(grp["New Dept"]).isin(lk.sweep_depts)]
-        pool_by_dept = swept.groupby("New Dept", sort=False)["_net"].sum()
+        swept = grp.assign(_net=net)[grp["New Dept Code"].isin(lk.sweep_codes)]
+        pool_by_dept = swept.groupby("New Dept Code", sort=False)["_net"].sum()
         pool_by_dept = pool_by_dept[pool_by_dept != 0]
         pool = float(pool_by_dept.sum())
         if not len(pool_by_dept):
@@ -505,18 +475,18 @@ def sweep_overhead(cfg: Config, out: pd.DataFrame, lk: Lookups) -> pd.DataFrame:
         description = f"{cfg.overhead_account_name} {stamp:%m%y}"
 
         # Reversal: one row per swept dept, at 100% of its accumulated cost.
-        rows = [{"New Dept": dept, "Amount": -amount, "Percentage": 1.0,
+        rows = [{"New Dept Code": code, "Amount": -amount, "Percentage": 1.0,
                  "Allocation": -amount}
-                for dept, amount in pool_by_dept.items()]
+                for code, amount in pool_by_dept.items()]
         # Charge-out: the pool spread over the receiving depts.
-        rows += [{"New Dept": dept, "Amount": pool, "Percentage": float(weight),
+        rows += [{"New Dept Code": code, "Amount": pool, "Percentage": float(weight),
                   "Allocation": pool * float(weight)}
-                 for dept, weight in weights.items()]
+                 for code, weight in weights.items()]
 
         block = pd.DataFrame(rows)
         block["Date"] = stamp
         block["period"] = period
-        block["Dept"] = block["New Dept"]            # booked on the dept itself
+        block["Dept Code"] = block["New Dept Code"]  # booked on the dept itself
         block["Description"] = description
         block["Code"] = cfg.overhead_account_code
         block["Account Name"] = cfg.overhead_account_name
@@ -532,20 +502,18 @@ def sweep_overhead(cfg: Config, out: pd.DataFrame, lk: Lookups) -> pd.DataFrame:
     df["Reporting Account Name"] = df["Code"].map(lk.code_to_reporting)
     df["Reporting Code"] = df["Code"].map(lk.code_to_reporting_code)
     df["Reporting Account"] = df["Code"].map(lk.code_to_reporting_acct)
-    # These rows are generated by the distribution, not read off a GL line, so
-    # there is no code to inherit. The department name is one this engine chose
-    # from the PC master, so the master resolves it straight back to its code —
-    # and Div/PC then come from the code like everywhere else.
-    dept_key = _norm(df["New Dept"])
-    code = dept_key.map(lk.dept_to_code)
-    df["Dept Code"] = code
-    df["New Dept Code"] = code
-    df["Div"] = code.map(lk.code_to_div).fillna(dept_key.map(lk.dept_to_div))
-    df["PC"] = code.map(lk.code_to_pc).fillna(dept_key.map(lk.dept_to_pc))
-    unresolved = int(code.isna().sum())
+    # These rows are generated by the distribution, not read off a GL line; they
+    # carry the code of the department they reverse or charge, and its name,
+    # Div and PC come from the master like everywhere else.
+    code = _strip(df["New Dept Code"])
+    df["New Dept"] = code.map(lk.code_to_dept)
+    df["Dept"] = df["New Dept"]
+    df["Div"] = code.map(lk.code_to_div)
+    df["PC"] = code.map(lk.code_to_pc)
+    unresolved = int(df["New Dept"].isna().sum())
     if unresolved:
-        logger.warning("overhead sweep: %d row(s) whose department is not in the "
-                       "PC master, left without a code", unresolved)
+        logger.warning("overhead sweep: %d row(s) whose department code is not in "
+                       "the PC master", unresolved)
     # Debit/Credit restate the signed Amount the way the GL feed does.
     df["Debit"] = df["Amount"].clip(lower=0.0)
     df["Credit"] = (-df["Amount"]).clip(lower=0.0)
@@ -609,7 +577,7 @@ def validate(cfg: Config, resolved: pd.DataFrame, out: pd.DataFrame,
 
     # 3. Percentage integrity (warn only).
     for method, grp in pd.concat([lk.alloc_other, lk.alloc_lab]).groupby(
-            ["Distribution", "_acct_key"], dropna=False):
+            ["Distribution", "Account Code"], dropna=False):
         s = grp["Percentage"].sum()
         if abs(s - 1.0) > 1e-6:
             logger.warning("percentage set != 1 for %s: sum=%.6f", method, s)
@@ -619,10 +587,16 @@ def validate(cfg: Config, resolved: pd.DataFrame, out: pd.DataFrame,
         breaches.append(f"{len(rejects)} rejected row(s) (method with no ALLOCATION match)")
 
     # 5. Referential integrity (warn — list misses).
-    miss_dept = set(_norm(out["New Dept"]).dropna()) - lk.pc_depts
-    miss_dept |= set(_norm(resolved["Dept"]).dropna()) - lk.pc_depts
+    miss_dept = set(_strip(out["New Dept Code"]).dropna()) - lk.pc_codes
+    miss_dept |= set(_strip(resolved["Dept Code"]).dropna()) - lk.pc_codes
     if miss_dept:
-        logger.warning("Dept/New Dept not in PC master: %s", sorted(miss_dept)[:10])
+        logger.warning("Dept code not in PC master: %s", sorted(miss_dept)[:10])
+    no_code = int(resolved["Dept Code"].isna().sum())
+    if no_code:
+        logger.warning("%d GL line(s) with no department code and a name the PC "
+                       "master does not know: %s", no_code,
+                       sorted(set(resolved.loc[resolved["Dept Code"].isna(), "Dept"]
+                                  .dropna().astype(str)))[:10])
     miss_code = set(resolved["Account Code"].dropna()) - lk.coa_codes
     if miss_code:
         logger.warning("Account Code not in COA: %s", sorted(miss_code)[:10])
@@ -654,7 +628,7 @@ def validate(cfg: Config, resolved: pd.DataFrame, out: pd.DataFrame,
     # The receiving rows are the roster of `overhead_weights`, which excludes the
     # swept depts by construction, so splitting on that is exact whatever the signs.
     if len(overhead):
-        charged_out = ~_norm(overhead["New Dept"]).isin(lk.sweep_depts)
+        charged_out = ~overhead["New Dept Code"].isin(lk.sweep_codes)
         pool = float(overhead.loc[charged_out, "Allocation"].sum())
     else:
         pool = 0.0
@@ -913,7 +887,8 @@ def run(cfg: Config, dry_run: bool = False, recompute_basis: bool = False,
 
     refreshed = None
     if recompute_basis:
-        from cost_distribution.basis import recompute_allocation, verify_against
+        from cost_distribution.basis import attach_all_codes, recompute_allocation, verify_against
+        sheets = attach_all_codes(cfg, sheets)
         refreshed = recompute_allocation(cfg, sheets["ALLOCATION"], sheets["FTE"], sheets["REV"])
         verify_against(cfg, refreshed, sheets["ALLOCATION"])
         sheets["ALLOCATION"] = refreshed
@@ -1018,6 +993,10 @@ def main() -> None:
     parser.add_argument("--import-fixed", action="store_true",
                         help="seed the global basis_fixed table from the Fixed rows of "
                              "--period's basis_allocation, then exit")
+    parser.add_argument("--fill-codes", action="store_true",
+                        help="write the department/account code into basis rows stored "
+                             "with only a name (--period limits it to one month; without "
+                             "it every month is filled), then exit")
     parser.add_argument("--import-gl", action="store_true",
                         help="seed the gl_entry table for --period from the workbook, then exit")
     parser.add_argument("--import-gl-from-accounting", action="store_true",
@@ -1091,10 +1070,10 @@ def main() -> None:
         if not period:
             parser.error("--verify-basis requires --period MMM-YYYY (e.g. JUL-2026)")
         from cost_distribution.basis import (
-            coa_reporting_conflicts, recompute_allocation, drift_by_method)
+            attach_all_codes, coa_reporting_conflicts, recompute_allocation, drift_by_method)
         from load.cost_distribution_basis import read_basis_from_db
         from load.cost_distribution_db import get_cost_engine
-        db = read_basis_from_db(period, get_cost_engine())
+        db = attach_all_codes(cfg, read_basis_from_db(period, get_cost_engine()))
 
         # The COA master states each account's reporting line three times over
         # (code, name, label). Renumbering an account into a different line
@@ -1131,6 +1110,20 @@ def main() -> None:
         logger.info("all %d method(s) agree with their basis", len(report))
         return
 
+    if args.fill_codes:
+        from load.cost_distribution_basis import fill_basis_codes
+        from load.cost_distribution_db import get_cost_engine
+        rep = fill_basis_codes(cfg, get_cost_engine(), period)
+        unresolved = rep.pop("unresolved")
+        logger.info("codes filled %s: %s", period or "(every period)", rep)
+        for table, names in unresolved.items():
+            for name, n in names.items():
+                logger.warning("  %s: %r (%d row(s)) resolves to no code", table, name, n)
+        if unresolved:
+            raise SystemExit("some rows have no code — fill them by hand or add the old "
+                             "name to Config.dept_aliases")
+        return
+
     if args.import_fixed:
         if not period:
             parser.error("--import-fixed requires --period MMM-YYYY (e.g. JUL-2026)")
@@ -1144,14 +1137,17 @@ def main() -> None:
     if args.rebuild_rev:
         if not period:
             parser.error("--rebuild-rev requires --period MMM-YYYY (e.g. SEP-2026)")
-        from cost_distribution.basis import recompute_revenue_percentages
+        from cost_distribution.basis import attach_codes, recompute_revenue_percentages
         from load.cost_distribution_basis import persist_rev, read_basis_from_db
         from load.cost_distribution_db import get_cost_engine
         from load.cost_distribution_period import assert_period_open
         engine = get_cost_engine()
         assert_period_open(engine, period, "rebuild basis_rev")
 
-        rev = read_basis_from_db(period, engine)["REV"]
+        # Written back with each division's department code, so the stored
+        # REV is keyed the way the recompute reads it.
+        db = read_basis_from_db(period, engine, optional={"ALLOCATION"})
+        rev = attach_codes(cfg, "REV", db["REV"], db)
         refreshed = recompute_revenue_percentages(cfg, rev)
         n = persist_rev(period, refreshed, engine)
         logger.info("rebuilt basis_rev for %s: %d row(s) written", period, n)
@@ -1160,7 +1156,8 @@ def main() -> None:
     if args.rebuild_allocation:
         if not period:
             parser.error("--rebuild-allocation requires --period MMM-YYYY (e.g. JUL-2026)")
-        from cost_distribution.basis import basis_column, recompute_allocation, verify_against
+        from cost_distribution.basis import (
+            attach_all_codes, attach_codes, basis_column, recompute_allocation, verify_against)
         from cost_distribution.periods import date_to_period
         from load.cost_distribution_basis import (
             latest_allocation_period, persist_allocation, read_basis_from_db,
@@ -1173,7 +1170,7 @@ def main() -> None:
 
         # ALLOCATION is what this step produces, so a month that has none yet is
         # not an error here.
-        db = read_basis_from_db(period, engine, optional={"ALLOCATION"})
+        db = attach_all_codes(cfg, read_basis_from_db(period, engine, optional={"ALLOCATION"}))
         stored = db["ALLOCATION"]
 
         # Two things the recompute needs beyond FTE/REV: the fixed splits, and
@@ -1181,7 +1178,7 @@ def main() -> None:
         # cannot be discovered from FTE/REV). The fixed splits come from the
         # global basis_fixed, so a new month needs no previous month; the roster
         # comes from this period's own ALLOCATION, or the newest earlier one.
-        fixed = read_fixed_from_db(engine)
+        fixed = attach_codes(cfg, "ALLOCATION", read_fixed_from_db(engine), db)
         if fixed.empty:
             if stored.empty:
                 raise SystemExit(
@@ -1202,8 +1199,8 @@ def main() -> None:
                     roster_src = stored
                 else:
                     logger.info("carrying the receiving-dept roster from %s", carried)
-                    roster_src = read_basis_from_db(
-                        date_to_period(carried), engine)["ALLOCATION"]
+                    roster_src = attach_codes(cfg, "ALLOCATION", read_basis_from_db(
+                        date_to_period(carried), engine)["ALLOCATION"], db)
             # Only the derived methods are taken from the roster source; its own
             # fixed rows are ignored in favour of basis_fixed.
             derived = roster_src[basis_column(cfg, roster_src["Distribution"]) != "Fixed"] \

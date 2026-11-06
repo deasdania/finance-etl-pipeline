@@ -74,6 +74,37 @@ def _base(cfg, sheets):
     return lk, resolved, P.enrich(children, lk), rejects
 
 
+# The masters the recompute tests resolve their department/account names
+# against: every name those tests use, each with its code.
+_PC = pd.DataFrame([
+    {"Dept Code": c, "Dept": d, "Div": d, "PC": pc}
+    for c, d, pc in [("A1", "Admin One", _ADMIN), ("A2", "Admin Two", _ADMIN),
+                     ("R1", "Rev One", _REV), ("R2", "Rev Two", _REV),
+                     ("R3", "Rev Three", _REV), ("N1", "Newcomer", _REV),
+                     ("X1", "Absent Dept", _REV)]])
+_COA = pd.DataFrame([
+    {"Code": "6101-00-000", "Account Name": "Salary Expense"},
+    {"Code": "6201-00-000", "Account Name": "Lab Chemical Material"},
+])
+
+
+def _coded(cfg, alloc=None, fte=None, rev=None):
+    """The frames keyed on codes, as every caller of the recompute passes them."""
+    from cost_distribution.basis import attach_all_codes
+    sheets = {"PC": _PC, "COA": _COA, "LOGIC": pd.DataFrame()}
+    for name, frame in (("ALLOCATION", alloc), ("FTE", fte), ("REV", rev)):
+        if frame is not None:
+            sheets[name] = frame
+    return attach_all_codes(cfg, sheets)
+
+
+def _recompute(cfg, alloc, fte, rev):
+    """recompute_allocation over coded frames -> (refreshed, the coded ALLOCATION)."""
+    from cost_distribution.basis import recompute_allocation
+    s = _coded(cfg, alloc, fte, rev)
+    return recompute_allocation(cfg, s["ALLOCATION"], s["FTE"], s["REV"]), s["ALLOCATION"]
+
+
 # --- period helpers --------------------------------------------------------
 @pytest.mark.parametrize("period,expected", [
     ("JUL-2026", "JUN-2026"), ("JAN-2026", "DEC-2025"), ("2026-03", "FEB-2026"),
@@ -201,8 +232,8 @@ def test_coa_without_the_rl_master_still_checks_its_own_label():
 def test_overhead_weights_exclude_swept_depts_and_renormalise(cfg, sheets):
     lk = P.build_lookups(cfg, sheets)
     w = P.overhead_weights(cfg, lk)
-    assert set(w.index) == {"Rev One", "Rev Two"}       # admin depts dropped
-    assert w.to_dict() == {"Rev One": 0.5, "Rev Two": 0.5}  # 0.25/0.5 renormalised
+    assert set(w.index) == {"R1", "R2"}                 # admin depts dropped
+    assert w.to_dict() == {"R1": 0.5, "R2": 0.5}        # 0.25/0.5 renormalised
     assert w.sum() == pytest.approx(1.0)
 
 
@@ -407,7 +438,6 @@ def test_basis_of_labels_every_method(cfg):
 
 
 def test_recompute_stamps_the_basis_column(cfg, sheets):
-    from cost_distribution.basis import recompute_allocation
     sheets["ALLOCATION"] = pd.concat([sheets["ALLOCATION"], pd.DataFrame([
         {"Distribution": "Lab Distribution", "Account Name": "Lab Chemical Material",
          "New Dept": "Rev One", "Percentage": 1.0}])], ignore_index=True)
@@ -415,7 +445,7 @@ def test_recompute_stamps_the_basis_column(cfg, sheets):
                          "Location Detail": "Head Office : Tower G"}])
     rev = pd.DataFrame([{"Div": "Rev One", "Percentage HO": 1.0,
                          "Percentage Certification Services": 1.0, "Percentage All": 1.0}])
-    out = recompute_allocation(cfg, sheets["ALLOCATION"], fte, rev)
+    out, _ = _recompute(cfg, sheets["ALLOCATION"], fte, rev)
     labels = dict(zip(out["Distribution"], out["Basis"]))
     assert labels["FTE - All"] == "basis_fte"
     assert labels["Lab Distribution"] == "Fixed"
@@ -432,25 +462,47 @@ def test_tower_scopes_use_location_detail(cfg):
 
 def test_fte_factors_are_headcount_share_within_scope(cfg):
     fte = pd.DataFrame([
-        {"HC": 3, "Dept": "Rev One", "Location": "Head Office",
+        {"HC": 3, "Dept Code": "R1", "Dept": "Rev One", "Location": "Head Office",
          "Location Detail": "Head Office : Tower G"},
-        {"HC": 1, "Dept": "Rev Two", "Location": "Head Office",
+        {"HC": 1, "Dept Code": "R2", "Dept": "Rev Two", "Location": "Head Office",
          "Location Detail": "Head Office : Tower G"},
-        {"HC": 9, "Dept": "Rev Two", "Location": "Laboratory",
+        {"HC": 9, "Dept Code": "R2", "Dept": "Rev Two", "Location": "Laboratory",
          "Location Detail": "Laboratory"},          # out of the Tower G scope
     ])
     from cost_distribution.basis import recompute_fte_factors
-    roster = {"Head Office : Tower G": ["Rev One", "Rev Two", "Absent Dept"]}
-    out = recompute_fte_factors(cfg, fte, roster)
-    got = dict(zip(out["New Dept"], out["Percentage"]))
-    assert got == {"Rev One": 0.75, "Rev Two": 0.25, "Absent Dept": 0.0}
+    roster = {"Head Office : Tower G": ["R1", "R2", "X1"]}
+    out = recompute_fte_factors(cfg, fte, roster, {"X1": "Absent Dept"})
+    got = dict(zip(out["New Dept Code"], out["Percentage"]))
+    assert got == {"R1": 0.75, "R2": 0.25, "X1": 0.0}
+    assert list(out["New Dept"].unique()) == ["Rev One", "Rev Two", "Absent Dept"]
+
+
+def test_headcount_is_shared_by_code_whatever_the_name_says(cfg):
+    """Two spellings of one department are one department.
+
+    OCT-2026's register still called D0042 "Corporate Services" for some heads
+    after the 2026-10-01 rename to "General Affair"; keyed on the name, that was
+    two receivers splitting one department's share.
+    """
+    fte = pd.DataFrame([
+        {"HC": 1, "Dept Code": "R1", "Dept": "Rev One", "Location": "Head Office",
+         "Location Detail": "x"},
+        {"HC": 1, "Dept Code": "R1", "Dept": "Rev One (former name)",
+         "Location": "Head Office", "Location Detail": "x"},
+        {"HC": 2, "Dept Code": "R2", "Dept": "Rev Two", "Location": "Head Office",
+         "Location Detail": "x"},
+    ])
+    from cost_distribution.basis import recompute_fte_factors
+    out = recompute_fte_factors(cfg, fte, {}).query("Distribution == 'FTE - All'")
+    assert dict(zip(out["New Dept Code"], out["Percentage"])) == {"R1": 0.5, "R2": 0.5}
 
 
 def test_fte_scope_on_missing_column_raises(cfg):
-    fte = pd.DataFrame([{"HC": 1, "Dept": "Rev One", "Location": "Head Office"}])
+    fte = pd.DataFrame([{"HC": 1, "Dept Code": "R1", "Dept": "Rev One",
+                         "Location": "Head Office"}])
     from cost_distribution.basis import recompute_fte_factors
     with pytest.raises(ValueError, match="Location Detail"):
-        recompute_fte_factors(cfg, fte, {"Head Office : Tower G": ["Rev One"]})
+        recompute_fte_factors(cfg, fte, {"Head Office : Tower G": ["R1"]})
 
 
 def _fte_rev(cfg, sheets, headcount):
@@ -478,8 +530,8 @@ def test_drift_report_flags_a_stale_method(cfg, sheets):
     ])
     # ...while the register now says 3:1.
     fte, rev = _fte_rev(cfg, sheets, headcount=3)
-    refreshed = recompute_allocation(cfg, sheets["ALLOCATION"], fte, rev)
-    report = drift_by_method(cfg, refreshed, sheets["ALLOCATION"]).set_index("method")
+    refreshed, stored = _recompute(cfg, sheets["ALLOCATION"], fte, rev)
+    report = drift_by_method(cfg, refreshed, stored).set_index("method")
 
     assert not report.loc["FTE - All", "in_sync"]
     assert report.loc["FTE - All", "max_drift"] == pytest.approx(0.25)   # 0.5 vs 0.75
@@ -493,7 +545,7 @@ def test_drift_report_is_clean_once_rebuilt(cfg, sheets):
         {"Distribution": "FTE - All", "Account Name": None, "New Dept": "Rev Two", "Percentage": 0.5},
     ])
     fte, rev = _fte_rev(cfg, sheets, headcount=3)
-    rebuilt = recompute_allocation(cfg, sheets["ALLOCATION"], fte, rev)
+    rebuilt, _ = _recompute(cfg, sheets["ALLOCATION"], fte, rev)
     # Comparing the rebuilt basis against itself is what "in sync" means.
     report = drift_by_method(cfg, rebuilt, rebuilt).set_index("method")
     assert report["in_sync"].all()
@@ -507,8 +559,8 @@ def test_fixed_methods_never_drift(cfg, sheets):
         {"Distribution": "Corporate Services", "Account Name": None,
          "New Dept": "Rev One", "Percentage": 1.0}])], ignore_index=True)
     fte, rev = _fte_rev(cfg, sheets, headcount=3)
-    refreshed = recompute_allocation(cfg, sheets["ALLOCATION"], fte, rev)
-    report = drift_by_method(cfg, refreshed, sheets["ALLOCATION"]).set_index("method")
+    refreshed, stored = _recompute(cfg, sheets["ALLOCATION"], fte, rev)
+    report = drift_by_method(cfg, refreshed, stored).set_index("method")
     assert report.loc["Corporate Services", "basis"] == "Fixed"
     assert report.loc["Corporate Services", "max_drift"] == 0.0
 
@@ -517,10 +569,12 @@ def test_fixed_methods_never_drift(cfg, sheets):
                     reason="V.05 workbook not present")
 def test_recompute_reproduces_the_workbook_allocation():
     """Every derived method must rebuild from FTE/REV to the workbook's factors."""
-    from cost_distribution.basis import recompute_allocation, verify_against
+    from cost_distribution.basis import attach_all_codes, recompute_allocation, verify_against
     cfg = load_config()
     xl = pd.ExcelFile(cfg.input_path, engine="openpyxl")
-    alloc, fte, rev = (xl.parse(s) for s in ("ALLOCATION", "FTE", "REV"))
+    s = attach_all_codes(cfg, {n: xl.parse(n) for n in
+                               ("PC", "COA", "LOGIC", "ALLOCATION", "FTE", "REV")})
+    alloc, fte, rev = s["ALLOCATION"], s["FTE"], s["REV"]
     refreshed = recompute_allocation(cfg, alloc, fte, rev)
     assert verify_against(cfg, refreshed, alloc) == pytest.approx(0.0, abs=1e-9)
     assert len(refreshed) == len(alloc)
@@ -766,7 +820,10 @@ def test_reconciles_to_the_v05_workbook():
     # credit-balance rule (a later policy) is switched off to compare like
     # with like — this test is about the engine, not the sign convention.
     cfg = replace(load_config(), credit_balance_prefixes=())
-    out, rejects, recon = P.run(cfg, dry_run=True, period="JUL-2026")
+    # The workbook predates the sales distribution, and the comparison is the
+    # engine's alone — no database to read revenue attribution from.
+    out, rejects, recon = P.run(cfg, dry_run=True, period="JUL-2026",
+                                sales_attribution=False)
     wb = pd.read_excel(cfg.input_path, cfg.sheet_distribution)
     wb = wb[wb["date"].notna()]
 
@@ -965,13 +1022,11 @@ def test_bucket_resolves_a_name_the_pc_master_no_longer_knows(cfg, sheets):
     assert resolved.loc[0, P._BUCKET] == _ADMIN        # unresolvable by name alone
 
 
-def test_pc_master_without_codes_still_works(cfg, sheets):
-    """A V.04-shaped PC sheet has no Dept Code column at all."""
+def test_pc_master_without_codes_is_refused(cfg, sheets):
+    """Departments are keyed on their code, so a master without one has no key."""
     sheets["PC"] = sheets["PC"].drop(columns=["Dept Code"])
-    lk = P.build_lookups(cfg, sheets)
-    assert lk.code_to_bucket == {}
-    resolved = P.resolve_rule(cfg, sheets["GL"], lk)
-    assert resolved.loc[0, P._BUCKET] == _ADMIN
+    with pytest.raises(ValueError, match="Dept Code"):
+        P.build_lookups(cfg, sheets)
 
 
 def test_dept_aliases_agree_with_the_department_master():
@@ -1011,6 +1066,8 @@ def test_receiving_pc_follows_the_code_not_a_stale_name(cfg, sheets):
         # The code says D010; the name is stale and reads as D01's.
         "Dept Code": "D010", "Dept": "System Certification Services",
     }])
+    # The fixture's ALLOCATION names departments this master does not have.
+    sheets["ALLOCATION"] = sheets["ALLOCATION"].iloc[0:0]
     _, _, base, _ = _base(cfg, sheets)
     row = base.iloc[0]
     assert row["New Dept Code"] == "D010"
@@ -1143,7 +1200,7 @@ def test_a_month_with_no_previous_allocation_rebuilds_from_fixed(cfg):
     rev = pd.DataFrame(columns=["Div", "Percentage Certification Services",
                                 "Percentage HO", "Percentage All"])
 
-    refreshed = recompute_allocation(cfg, fixed, fte, rev)
+    refreshed, _ = _recompute(cfg, fixed, fte, rev)
 
     # Fixed rows pass through untouched...
     lab = refreshed[refreshed["Distribution"] == "Lab Distribution"]
@@ -1176,7 +1233,7 @@ def test_a_carried_roster_keeps_departments_that_drop_to_zero(cfg):
     rev = pd.DataFrame(columns=["Div", "Percentage Certification Services",
                                 "Percentage HO", "Percentage All"])
 
-    refreshed = recompute_allocation(cfg, carried_roster, fte, rev)
+    refreshed, _ = _recompute(cfg, carried_roster, fte, rev)
 
     fte_all = refreshed[refreshed["Distribution"] == "FTE - All"].set_index("New Dept")
     assert list(fte_all.index) == ["Admin One", "Admin Two", "Rev One", "Rev Two"]
@@ -1208,7 +1265,7 @@ def test_a_department_new_to_the_basis_is_added_to_the_roster(cfg):
     rev = pd.DataFrame(columns=["Div", "Percentage Certification Services",
                                 "Percentage HO", "Percentage All"])
 
-    fte_all = (recompute_allocation(cfg, roster, fte, rev)
+    fte_all = (_recompute(cfg, roster, fte, rev)[0]
                .query("Distribution == 'FTE - All'").set_index("New Dept"))
 
     assert "Newcomer" in fte_all.index
@@ -1236,7 +1293,7 @@ def test_a_zero_share_department_stays_out_of_the_roster(cfg):
     ])
     fte = pd.DataFrame(columns=["Dept", "HC", "Location", "Location Detail"])
 
-    revenue = (recompute_allocation(cfg, roster, fte, rev)
+    revenue = (_recompute(cfg, roster, fte, rev)[0]
                .query("Distribution == 'Revenue'"))
 
     assert list(revenue["New Dept"]) == ["Rev One"]
@@ -1551,3 +1608,137 @@ def test_a_revenue_row_with_no_counterpart_keeps_what_it_had():
 def test_no_sales_rows_at_all_changes_nothing():
     before = _revenue_out()
     assert P.apply_sales_attribution(before, pd.DataFrame(), _rl_rows()).equals(before)
+
+
+# --- codes are the keys, names only labels -----------------------------------
+def test_a_renamed_account_still_follows_its_logic_rule(cfg, sheets):
+    """LOGIC used to key on the account name too, so a renamed account fell
+    through to a direct charge. The code alone now finds the rule."""
+    sheets["LOGIC"] = pd.DataFrame([{
+        "Account Code": "6101-00-000", "Account Name": "Salary Expense",
+        "PC": _ADMIN, "Distribution": "FTE - All", "Code": None}])
+    sheets["GL"].loc[0, "Account Name"] = "Salaries (renamed in Zahir)"
+    _, resolved, base, _ = _base(cfg, sheets)
+    assert resolved.loc[0, P._METHOD] == "FTE - All"
+    assert base[base[P._GL_ID] == 0]["New Dept Code"].nunique() == 4
+
+
+def test_lab_distribution_joins_on_the_account_code(cfg, sheets):
+    """A Lab split stated under an account's old name still applies to it."""
+    sheets["LOGIC"] = pd.DataFrame([{
+        "Account Code": "6101-00-000", "Account Name": "Salary Expense",
+        "PC": _ADMIN, "Distribution": "Lab Distribution", "Code": None}])
+    sheets["ALLOCATION"] = pd.DataFrame([
+        {"Distribution": "Lab Distribution", "Account Code": "6101-00-000",
+         "Account Name": "Salary Expense (old wording)", "New Dept": d, "Percentage": p}
+        for d, p in (("Rev One", 0.6), ("Rev Two", 0.4))])
+    sheets["GL"].loc[0, "Account Name"] = "Salary Expense, renamed"
+    _, _, base, rejects = _base(cfg, sheets)
+    assert not len(rejects)
+    line = base[base[P._GL_ID] == 0].set_index("New Dept Code")["Allocation"]
+    assert line.to_dict() == {"R1": pytest.approx(60.0), "R2": pytest.approx(40.0)}
+
+
+def test_an_allocation_row_under_a_former_name_reaches_its_department(cfg, sheets):
+    """The JUL/AUG-2026 failure: basis rows still said "QHSE" after D0021 was
+    renamed, so their cost landed on no department and no profit centre — and
+    an administrative department was charged overhead instead of being swept."""
+    cfg = replace(cfg, dept_aliases={"Admin One (old)": "Admin One"})
+    sheets["ALLOCATION"].loc[0, "New Dept"] = "Admin One (old)"
+    lk, _, base, _ = _base(cfg, sheets)
+    assert "A1" in set(lk.alloc_other["New Dept Code"])
+    assert set(lk.alloc_other["New Dept"]) >= {"Admin One"}     # current name shown
+    assert set(P.overhead_weights(cfg, lk).index) == {"R1", "R2"}  # A1 still swept
+
+
+def test_a_department_that_resolves_to_no_code_is_refused(cfg, sheets):
+    sheets["ALLOCATION"].loc[0, "New Dept"] = "Nobody Knows Me"
+    with pytest.raises(ValueError, match="Nobody Knows Me"):
+        P.build_lookups(cfg, sheets)
+
+
+def test_a_zero_share_department_with_no_code_is_dropped(cfg, sheets):
+    sheets["ALLOCATION"] = pd.concat([sheets["ALLOCATION"], pd.DataFrame([
+        {"Distribution": "FTE - All", "Account Name": None,
+         "New Dept": "Long Gone", "Percentage": 0.0}])], ignore_index=True)
+    lk = P.build_lookups(cfg, sheets)
+    assert "Long Gone" not in set(lk.alloc_other["New Dept"])
+
+
+def test_a_department_stated_twice_is_paid_once(cfg, sheets):
+    """SEP-2026 held MD's Secretary twice in three methods — 1.0035 a method."""
+    sheets["ALLOCATION"] = pd.concat([sheets["ALLOCATION"], sheets["ALLOCATION"].iloc[[2]]],
+                                     ignore_index=True)
+    lk, _, base, _ = _base(cfg, sheets)
+    assert lk.alloc_other["Percentage"].sum() == pytest.approx(1.0)
+
+
+def test_a_zero_copy_beside_a_paying_one_is_a_roster_marker(cfg, sheets):
+    """JUL-2026: the same department at 0% and at 1.4286% in one method."""
+    sheets["ALLOCATION"] = pd.concat([sheets["ALLOCATION"], pd.DataFrame([
+        {"Distribution": "FTE - All", "Account Name": None, "New Dept": "Rev One",
+         "Percentage": 0.0}])], ignore_index=True)
+    lk = P.build_lookups(cfg, sheets)
+    rev_one = lk.alloc_other[lk.alloc_other["New Dept Code"] == "R1"]
+    assert rev_one["Percentage"].tolist() == [0.25]
+
+
+def test_two_different_shares_for_one_department_are_refused(cfg, sheets):
+    sheets["ALLOCATION"] = pd.concat([sheets["ALLOCATION"], pd.DataFrame([
+        {"Distribution": "FTE - All", "Account Name": None, "New Dept": "Rev One",
+         "Percentage": 0.1}])], ignore_index=True)
+    with pytest.raises(ValueError, match="different percentages"):
+        P.build_lookups(cfg, sheets)
+
+
+def test_a_stored_code_wins_over_the_name_beside_it(cfg, sheets):
+    """Once a row carries its code, what its name says no longer matters."""
+    sheets["ALLOCATION"]["New Dept Code"] = ["A1", "A2", "R1", "R2"]
+    sheets["ALLOCATION"]["New Dept"] = ["x", "y", "z", "System Certification Services"]
+    lk = P.build_lookups(cfg, sheets)
+    assert lk.alloc_other["New Dept"].tolist() == ["Admin One", "Admin Two", "Rev One", "Rev Two"]
+
+
+def test_a_misnamed_logic_rule_gives_way_to_the_coa_name(cfg, sheets):
+    """The V.05 workbook states 7201 under two names and two methods; the row
+    naming the account as COA does is the rule."""
+    sheets["COA"] = pd.concat([sheets["COA"], pd.DataFrame([{
+        "Code": "7201-00-000", "Account Name": "Depreciation Of Leasing Off. Building",
+        "Reporting Code": "300", "Reporting Line": "Depreciation",
+        "Reporting Account": "300 Depreciation"}])], ignore_index=True)
+    sheets["LOGIC"] = pd.DataFrame([
+        {"Account Code": "7201-00-000", "Account Name": "Depreciation Of Leasing Off. Building",
+         "PC": _ADMIN, "Distribution": "FTE - All", "Code": None},
+        {"Account Code": "7201-00-000", "Account Name": "Depreciation Of Leasing Car Vehicle",
+         "PC": _ADMIN, "Distribution": "Revenue HO", "Code": None}])
+    lk = P.build_lookups(cfg, sheets)
+    assert lk.rule["_method"].tolist() == ["FTE - All"]
+
+
+def test_fill_basis_codes_writes_codes_and_leaves_stored_ones_alone(cfg, cost_engine):
+    from sqlalchemy.orm import sessionmaker
+    from models.cost_distribution import BasisFTE, BasisPC, BasisCOA
+    from load.cost_distribution_basis import fill_basis_codes, read_basis_from_db
+    cfg = replace(cfg, dept_aliases={"Rev One (old)": "Rev One"})
+    Session = sessionmaker(bind=cost_engine, future=True)
+    with Session() as s:
+        s.add_all([BasisPC(dept_code=c, dept=d, div=d, pc=_REV)
+                   for c, d in (("R1", "Rev One"), ("R2", "Rev Two"))])
+        s.add(BasisCOA(code="6101-00-000", account_name="Salary Expense"))
+        s.add_all([BasisFTE(period=date(2026, 10, 1), hc=1, dept=d, dept_code=c)
+                   for d, c in (("Rev One (old)", None), ("Rev Two", "R1"), ("Who", None))])
+        s.commit()
+    _seed_allocation(cost_engine, date(2026, 10, 1), [
+        {"distribution": "Lab Distribution", "basis": "Fixed",
+         "account_name": "Salary Expense", "new_dept": "Rev Two", "percentage": 1.0}])
+
+    rep = fill_basis_codes(cfg, cost_engine, "OCT-2026")
+
+    assert rep["basis_fte"] == 1
+    assert rep["unresolved"]["basis_fte"] == {"Who": 1}
+    assert rep["basis_allocation"] == 1
+    assert rep["basis_allocation.account_code"] == 1
+    with Session() as s:
+        codes = {r.dept: r.dept_code for r in s.query(BasisFTE)}
+    assert codes == {"Rev One (old)": "R1", "Rev Two": "R1", "Who": None}   # R1 kept as stored
+    assert fill_basis_codes(cfg, cost_engine, "OCT-2026")["basis_fte"] == 0  # idempotent

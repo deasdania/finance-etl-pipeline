@@ -102,6 +102,14 @@ class Config:
     overhead_account_code: str = "7501-00-000"
     overhead_account_name: str = "Allocation Overhead"
 
+    # --- Keys -------------------------------------------------------------
+    # Every basis row is joined on codes — the department's `Dept Code` and the
+    # account's `Account Code` — never on names. A name is a label, re-read from
+    # the PC/COA master for its code, so a rename changes what a row says and
+    # nothing about where its money goes. A row stored without a code has it
+    # resolved from its name once (see cost_distribution.basis.attach_codes),
+    # through the master's current names and `dept_aliases` below.
+
     # --- GL sourced from accounting.gl (--import-gl-from-accounting) ------
     # The distribution covers revenue (4xxx) and cost (5 cost of sales,
     # 6 operating expense, 7 depreciation/allocation). Still excluded is
@@ -125,14 +133,32 @@ class Config:
     # "Automotive" and D01 is "System Certification Services". An earlier version
     # of this map sent CERTIFICATION SERVICES to "Integrated Management System",
     # which is D010 — a different department.
+    #
+    # The same map lets a basis row stored before codes existed (FTE, REV,
+    # ALLOCATION up to SEP-2026) find its department. The 2026-10-01 renames
+    # below were read off basis_fte: the same employees, AUG under the old name
+    # and SEP under the new one.
+    #
+    # A former name that is now *another* department's current name cannot be
+    # listed — "System Certification Services" was D010's name before it was
+    # D01's. A row carrying it resolves to D01, today's owner of the name; only
+    # its code can say otherwise.
     dept_aliases: Dict[str, str] = field(default_factory=lambda: {
         "Automotive (System Certification Services Technical Ops)": "Automotive",
         "CERTIFICATION SERVICES": "System Certification Services",
+        "Comp., Transf. & Improvement": "Systems, Innovation & Digitalization",   # D002
+        "QHSE": "Corporate Management System",                                    # D0021
+        "Legal & Compliance": "Legal Adm. Support",                               # D0023
+        "Transformation and Improvement": "Corporate Innovation & Sustainability", # D0024
+        "IT & Digital Transformation": "IT & Digitalization",                     # D0025
+        "Corporate Services": "General Affair",                                   # D0042
+        "Corporate Business Development": "Corporate Portofolio & Client Management",  # D008
     })
-    # Same for account names. The LOGIC rule key includes the account name (one
-    # account code can carry different methods per name — see build_lookups), so
-    # a stale name silently demotes a distributed line to a direct charge. These
-    # are renames V.05 made that accounting's own COA has not picked up.
+    # Same for account names. Nothing joins on them any more — LOGIC and Lab
+    # Distribution key on the account code — but gl_entry and the output still
+    # show the name, and these are renames V.05 made that accounting's own COA
+    # has not picked up. They also let a basis row stored without an account code
+    # resolve one from its old name.
     # NOT derivable from the COA sheet: COA itself still holds the old name here.
     account_name_aliases: Dict[str, str] = field(default_factory=lambda: {
         "Internal Events, Meeting and Briefing": "Internal Events",
